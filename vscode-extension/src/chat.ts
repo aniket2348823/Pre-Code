@@ -73,36 +73,34 @@ export class VigilAgentChatParticipant {
         }
     }
 
+    // parseAction treats a keyword as a command ONLY when it is the entire
+    // prompt. A keyword followed by natural language ("review my auth handler
+    // for race conditions") is a question, not a command: it falls through to
+    // the general path, which forwards the full prompt to the review pipeline.
+    //
+    // Prefix matching here used to swallow those words — scan, verify, review,
+    // dual, deep and parallel start plenty of ordinary sentences about code —
+    // and the command handlers then dropped the remainder, so the user's
+    // actual question never reached the backend.
     private parseAction(prompt: string): { type: string; args: string } {
-        const lower = prompt.toLowerCase().trim();
-        // Strip the leading command keyword; the remainder is the generation
-        // prompt used when no editor code is available.
-        const restAfter = (keyword: string): string => prompt.slice(keyword.length).trim();
-
-        if (lower.startsWith('scanfile ')) {
-            return { type: 'scan', args: restAfter('scanfile') };
+        switch (prompt.toLowerCase().trim()) {
+            case 'scan':
+            case 'scanfile':
+                return { type: 'scan', args: '' };
+            case 'verify':
+            case 'review':
+                return { type: 'verify', args: '' };
+            case 'dual':
+            case 'dualengine':
+            case 'deep':
+            case 'parallel':
+                return { type: 'dualengine', args: '' };
+            case 'help':
+            case '?':
+                return { type: 'help', args: '' };
+            default:
+                return { type: 'general', args: prompt };
         }
-        if (lower.startsWith('scan ')) {
-            return { type: 'scan', args: restAfter('scan') };
-        }
-        if (lower === 'scan' || lower === 'scanfile') {
-            return { type: 'scan', args: '' };
-        }
-        if (lower.startsWith('verify ') || lower.startsWith('review ')) {
-            return { type: 'verify', args: restAfter(lower.startsWith('verify ') ? 'verify' : 'review') };
-        }
-        if (lower === 'verify' || lower === 'review') {
-            return { type: 'verify', args: '' };
-        }
-        if (lower.startsWith('dual') || lower.startsWith('deep') || lower.startsWith('parallel')) {
-            const space = prompt.indexOf(' ');
-            const args = space >= 0 ? prompt.slice(space + 1).trim() : '';
-            return { type: 'dualengine', args };
-        }
-        if (lower === 'help' || lower === '?') {
-            return { type: 'help', args: '' };
-        }
-        return { type: 'general', args: prompt };
     }
 
     // getEditorCode returns the active editor's code + context when a file
@@ -326,9 +324,9 @@ export class VigilAgentChatParticipant {
 | \`help\` | Show this help message |
 
 **Usage:**
-- Open a file in the editor → type \`@vigilagent scan\`, \`@vigilagent verify\`, or \`@vigilagent dual\`
-- **No file open?** Type \`@vigilagent scan <prompt>\` (e.g. \`@vigilagent scan generate a function to add two numbers\`) — the LLM generates the code, and it passes through the VigilAgent backend layer (deterministic engine + LLM reviewers) before you see it
-- Or just type \`@vigilagent <prompt>\` — the generated output is scanned the same way
+- Open a file in the editor → type \`@vigilagent scan\`, \`@vigilagent verify\`, or \`@vigilagent dual\` (keyword alone acts on the open file)
+- **No file open?** Just type \`@vigilagent <prompt>\` (e.g. \`@vigilagent generate a function to add two numbers\`) — the LLM generates the code, and it passes through the VigilAgent backend layer (deterministic engine + LLM reviewers) before you see it
+- Anything longer than a bare keyword is treated as a question and forwarded to the pipeline in full
 
 **Dual-Engine Analysis:**
 The \`dual\` command runs BOTH engines simultaneously:

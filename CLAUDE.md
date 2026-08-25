@@ -2,7 +2,19 @@
 
 ## Overview
 
-VigilAgent is an AI agent management platform built with Go. It provides real-time monitoring, analytics, and control for AI agents via REST APIs.
+VigilAgent is an AI code-verification platform built with Go. LLM output is
+routed through a deterministic analysis engine and an LLM analysis engine in
+parallel, merged with corroboration scoring, and released with a signed
+provenance record.
+
+## Surfaces
+
+- **API** (`cmd/api`) — REST backend, `/api/v1/review`, `/api/v1/deep-analyze`
+- **Gateway** (`cmd/proxy`) — scan-and-release `/v1/responses`, provenance signing
+- **MCP server** (`cmd/mcp`) — 14 tools over stdio; Cursor, Cline, Claude Desktop
+- **VS Code extension** (`vscode-extension/`) — registers as a chat model
+  provider so VigilAgent appears in the native model picker; every chat request
+  flows through the gateway
 
 ## Tech Stack
 
@@ -45,6 +57,19 @@ internal/
     anthropic.go        # Anthropic adapter (HTTP API)
     health.go           # Health monitor (Healthy/Degraded/Unhealthy/Down)
     circuit_breaker.go  # Circuit breaker pattern (Closed/Open/HalfOpen)
+  proxy/                # Secure AI Gateway
+    dualengine.go       # Parallel deterministic + LLM analysis, corroboration scoring
+    providers.go        # Provider fan-out
+    streaming.go        # SSE scan-and-release
+    verdict.go          # Policy decision
+  scanner/              # Deterministic engine
+    semgrep.go          # Semgrep runner (self-skips when binary absent)
+    bandit.go           # Bandit runner (Python)
+    builtin.go          # Built-in regex rule set
+    analyzer.go         # Finding normalization + confidence
+    engine.go           # Analyzer orchestration + merge/score/filter
+  mcp/server.go         # MCP server — 14 tools, stdio JSON-RPC, BYOK + self-heal
+  signing/              # Provenance HMAC signing
   memory/               # Memory system
     episodic.go         # Episodic memory (past interactions)
     semantic.go         # Semantic memory (pgvector embeddings)
