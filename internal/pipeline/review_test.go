@@ -2,7 +2,9 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -408,6 +410,10 @@ func TestBuildSummary_WithReviewers(t *testing.T) {
 	szp := &ShiftZeroPipeline{}
 	report := &ReviewReport{
 		Duration: 100 * time.Millisecond,
+		// Scanned/Verdict are part of the report contract: a summary only
+		// prints pass counts for a review that actually happened.
+		Scanned: true,
+		Verdict: "fail",
 		Reviewers: []ReviewerOutput{
 			{Verdict: "pass"},
 			{Verdict: "fail"},
@@ -535,7 +541,7 @@ func (m *mockReviewProvider) Name() string { return "mock" }
 func mockCalls(m *mockReviewProvider) int { return int(atomic.LoadInt32(&m.callCount)) }
 
 // newHealthyRouter builds a ModelRouter with the mock provider marked healthy.
-func newHealthyRouter(t *testing.T, mock *mockReviewProvider) *llm.ModelRouter {
+func newHealthyRouter(t *testing.T, mock llm.Provider) *llm.ModelRouter {
 	t.Helper()
 	router := llm.NewModelRouter(&llm.RouterConfig{DefaultModel: "gpt-4o-mini"})
 	router.RegisterProvider("openai", mock)
@@ -645,14 +651,23 @@ func TestRunSingleCallReviewers_SingleCall(t *testing.T) {
 	}
 }
 
-func TestRunSingleCallReviewers_FallbackOnMalformed(t *testing.T) {
+func TestRunSingleCallReviewers_MalformedReturnsSingleWarn(t *testing.T) {
+	// The single-call contract is not retried in parallel: a malformed reply
+	// must not multiply into five more billable calls. The raw output is kept
+	// on one warn entry so the caller can see what the model actually said.
 	mock := &mockReviewProvider{content: "the model ignored the JSON contract"}
 	router := newHealthyRouter(t, mock)
 	szp := &ShiftZeroPipeline{llmRouter: router}
 
 	outputs, _ := szp.runSingleCallReviewers(context.Background(), "ctx", "prompt")
-	if len(outputs) != 5 {
-		t.Fatalf("expected fallback to 5 parallel reviewers, got %d", len(outputs))
+	if len(outputs) != 1 {
+		t.Fatalf("expected single warn reviewer for malformed output, got %d", len(outputs))
+	}
+	if outputs[0].Verdict != "warn" {
+		t.Errorf("expected warn verdict, got %q", outputs[0].Verdict)
+	}
+	if outputs[0].RawOutput != "the model ignored the JSON contract" {
+		t.Errorf("raw output not preserved: %q", outputs[0].RawOutput)
 	}
 }
 
@@ -816,7 +831,7 @@ func TestRunSingleReviewer_NilRouter(t *testing.T) {
 
 func TestRunSecurityFix_NilRouter(t *testing.T) {
 	szp := &ShiftZeroPipeline{}
-	_, err := szp.runSecurityFix(nil, "code", nil, nil)
+	_, err := szp.runSecurityFix(nil, "original prompt", "code", nil, nil)
 	if err == nil {
 		t.Error("expected error with nil router")
 	}
@@ -909,5 +924,466 @@ func TestRunReviewersInParallel_NilRouter(t *testing.T) {
 		if o.Verdict != "error" {
 			t.Errorf("reviewer %s verdict = %q, want error", o.Name, o.Verdict)
 		}
+	}
+}
+
+// ─── Degraded / incomplete review reporting ───────────────────────────────
+
+// mockFailProvider always fails, simulating an unavailable reviewer LLM.
+type mockFailProvider struct{}
+
+func (m *mockFailProvider) Chat(_ context.Context, _ *llm.ChatRequest) (*llm.ChatResponse, error) {
+	return nil, errors.New("provider unavailable")
+}
+
+func (m *mockFailProvider) Stream(_ context.Context, _ *llm.ChatRequest) (<-chan *llm.ChatChunk, error) {
+	return nil, errors.New("provider unavailable")
+}
+
+func (m *mockFailProvider) HealthCheck(_ context.Context) error { return nil }
+
+func (m *mockFailProvider) Name() string { return "mock-fail" }
+
+// stubAnalyzer is a scanner analyzer with controllable availability/failure.
+type stubAnalyzer struct {
+	name      string
+	available bool
+	err       error
+}
+
+func (a *stubAnalyzer) Name() string    { return a.name }
+func (a *stubAnalyzer) Available() bool { return a.available }
+func (a *stubAnalyzer) Analyze(_ context.Context, _ scanner.Input) ([]scanner.Finding, error) {
+	return nil, a.err
+}
+
+func TestReviewerCoverage(t *testing.T) {
+	tests := []struct {
+		name       string
+		reviewers  []ReviewerOutput
+		wantVer    string
+		wantScan   bool
+		wantDegrad []string
+	}{
+		{
+			name: "all five pass",
+			reviewers: []ReviewerOutput{
+				{Name: "security", Verdict: "pass"},
+				{Name: "architecture", Verdict: "pass"},
+				{Name: "compliance", Verdict: "pass"},
+				{Name: "cost", Verdict: "pass"},
+				{Name: "red_team", Verdict: "pass"},
+			},
+			wantVer:  "pass",
+			wantScan: true,
+		},
+		{
+			name: "all five error",
+			reviewers: []ReviewerOutput{
+				{Name: "security", Verdict: "error"},
+				{Name: "architecture", Verdict: "error"},
+				{Name: "compliance", Verdict: "error"},
+				{Name: "cost", Verdict: "error"},
+				{Name: "red_team", Verdict: "error"},
+			},
+			wantVer:    "no_verdict",
+			wantScan:   false,
+			wantDegrad: []string{"reviewers_unavailable"},
+		},
+		{
+			name:      "one warn counts as partial",
+			reviewers: []ReviewerOutput{{Name: "security", Verdict: "warn"}},
+			wantVer:   "warn",
+			wantScan:  true,
+			// 1 of 5 reviewers returned a usable verdict.
+			wantDegrad: []string{"reviewers_partial: 1/5"},
+		},
+		{
+			name: "fail wins over warn",
+			reviewers: []ReviewerOutput{
+				{Name: "security", Verdict: "fail"},
+				{Name: "architecture", Verdict: "warn"},
+				{Name: "compliance", Verdict: "pass"},
+				{Name: "cost", Verdict: "pass"},
+				{Name: "red_team", Verdict: "pass"},
+			},
+			wantVer:  "fail",
+			wantScan: true,
+		},
+		{
+			name:       "no reviewers at all",
+			reviewers:  nil,
+			wantVer:    "no_verdict",
+			wantScan:   false,
+			wantDegrad: []string{"reviewers_unavailable"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict, scanned, degraded := reviewerCoverage(tc.reviewers)
+			if verdict != tc.wantVer {
+				t.Errorf("verdict = %q, want %q", verdict, tc.wantVer)
+			}
+			if scanned != tc.wantScan {
+				t.Errorf("scanned = %v, want %v", scanned, tc.wantScan)
+			}
+			if len(degraded) != len(tc.wantDegrad) {
+				t.Fatalf("degraded = %v, want %v", degraded, tc.wantDegrad)
+			}
+			for i := range tc.wantDegrad {
+				if degraded[i] != tc.wantDegrad[i] {
+					t.Errorf("degraded[%d] = %q, want %q", i, degraded[i], tc.wantDegrad[i])
+				}
+			}
+		})
+	}
+}
+
+// TestRun_ZeroReviewersIsNotAPass covers the failure mode where every reviewer
+// LLM call fails: the report must say no_verdict/scanned=false and must not
+// read as a pass.
+func TestRun_ZeroReviewersIsNotAPass(t *testing.T) {
+	router := llm.NewModelRouter(&llm.RouterConfig{DefaultModel: "gpt-4o-mini"})
+	router.RegisterProvider("openai", &mockFailProvider{})
+	router.GetHealthMonitor().RecordSuccess("openai", time.Millisecond)
+
+	szp := NewShiftZeroPipeline(router, nil, nil, nil, nil, nil, nil)
+	report, err := szp.Run(context.Background(), &ReviewRequest{
+		Code:     "package main\n\nfunc main() {}\n",
+		Language: "go",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if report.Scanned {
+		t.Error("scanned must be false when no reviewer returned a verdict")
+	}
+	if report.Verdict != "no_verdict" {
+		t.Errorf("verdict = %q, want no_verdict", report.Verdict)
+	}
+	if len(report.Degraded) == 0 || report.Degraded[0] != "reviewers_unavailable" {
+		t.Errorf("degraded = %v, want reviewers_unavailable", report.Degraded)
+	}
+	if strings.Contains(report.Summary, "Reviewers: 0 passed") && !strings.Contains(report.Summary, "NO VERDICT") {
+		t.Errorf("summary reads like a pass: %q", report.Summary)
+	}
+	if !strings.Contains(report.Summary, "NO VERDICT") {
+		t.Errorf("summary must flag the missing verdict: %q", report.Summary)
+	}
+	if !strings.Contains(report.Summary, "not a clean pass") {
+		t.Errorf("summary must flag degraded coverage: %q", report.Summary)
+	}
+}
+
+// TestRun_UnparseableReviewersIsPartial covers the 1-of-5 case: the surviving
+// warn verdict is kept, but the report is marked degraded.
+func TestRun_UnparseableReviewersIsPartial(t *testing.T) {
+	mock := &mockReviewProvider{content: "the model ignored the JSON contract"}
+	router := newHealthyRouter(t, mock)
+
+	szp := NewShiftZeroPipeline(router, nil, nil, nil, nil, nil, nil)
+	report, err := szp.Run(context.Background(), &ReviewRequest{
+		Code:     "package main\n\nfunc main() {}\n",
+		Language: "go",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !report.Scanned {
+		t.Error("scanned should be true when one reviewer produced a verdict")
+	}
+	if report.Verdict != "warn" {
+		t.Errorf("verdict = %q, want warn", report.Verdict)
+	}
+	if len(report.Degraded) != 1 || report.Degraded[0] != "reviewers_partial: 1/5" {
+		t.Errorf("degraded = %v, want [reviewers_partial: 1/5]", report.Degraded)
+	}
+	if !strings.Contains(report.Summary, "reviewers_partial") {
+		t.Errorf("summary must surface partial reviewer coverage: %q", report.Summary)
+	}
+}
+
+// TestRun_AnalyzerCoverageSurfaces covers /review claiming "0 findings" while
+// semgrep crashed and bandit never ran.
+func TestRun_AnalyzerCoverageSurfaces(t *testing.T) {
+	engine := scanner.NewEngine(
+		&stubAnalyzer{name: "semgrep", available: true, err: errors.New("crashed")},
+		&stubAnalyzer{name: "bandit", available: false},
+	)
+	mock := &mockReviewProvider{content: fiveRoleContract}
+	router := newHealthyRouter(t, mock)
+
+	szp := NewShiftZeroPipeline(router, engine, nil, nil, nil, nil, nil)
+	report, err := szp.Run(context.Background(), &ReviewRequest{
+		Code:     "package main\n\nfunc main() {}\n",
+		Language: "go",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if got := report.AnalyzerErrors["semgrep"]; got == "" {
+		t.Errorf("analyzer_errors must carry semgrep, got %v", report.AnalyzerErrors)
+	}
+	if _, ok := report.AnalyzersSkipped["bandit"]; !ok {
+		t.Errorf("analyzers_skipped must carry bandit, got %v", report.AnalyzersSkipped)
+	}
+	foundSkipped, foundErrors := false, false
+	for _, d := range report.Degraded {
+		if strings.HasPrefix(d, "analyzers_skipped:") {
+			foundSkipped = true
+		}
+		if strings.HasPrefix(d, "analyzer_errors:") {
+			foundErrors = true
+		}
+	}
+	if !foundSkipped || !foundErrors {
+		t.Errorf("degraded must include analyzer coverage, got %v", report.Degraded)
+	}
+	if !strings.Contains(report.Summary, "DEGRADED") {
+		t.Errorf("summary must surface degraded analyzer coverage: %q", report.Summary)
+	}
+}
+
+// ─── D1-D2 regression coverage ─────────────────────────────────────────────
+
+// findingAnalyzer returns a fixed set of findings regardless of input, so a
+// re-validation loop keeps seeing the same issue.
+type findingAnalyzer struct {
+	findings []scanner.Finding
+}
+
+func (a *findingAnalyzer) Name() string    { return "stub-finding" }
+func (a *findingAnalyzer) Available() bool { return true }
+func (a *findingAnalyzer) Analyze(_ context.Context, _ scanner.Input) ([]scanner.Finding, error) {
+	return a.findings, nil
+}
+
+func criticalFinding() []scanner.Finding {
+	return []scanner.Finding{{
+		RuleID:      "stub-critical",
+		Severity:    scanner.SeverityCritical,
+		Message:     "stub critical issue",
+		Filename:    "input.go",
+		Line:        2,
+		Snippet:     "func main() {}",
+		Fingerprint: "stub-critical-fingerprint",
+		Confidence:  0.95,
+	}}
+}
+
+// roleAwareProvider answers reviewer calls with reviewContent and fix calls
+// (recognised by the "code improvement engine" system prompt) with fixContent.
+// It also captures the fix request so prompt threading can be asserted.
+type roleAwareProvider struct {
+	mu            sync.Mutex
+	reviewContent string
+	fixContent    string
+	fixPromptSeen string
+	calls         int
+}
+
+func (p *roleAwareProvider) Chat(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	isFix := false
+	var userContent string
+	for _, m := range req.Messages {
+		if strings.Contains(m.Content, "code improvement engine") {
+			isFix = true
+		}
+		if m.Role == "user" {
+			userContent = m.Content
+		}
+	}
+	if isFix {
+		p.fixPromptSeen = userContent
+		return &llm.ChatResponse{Content: p.fixContent, Model: "mock"}, nil
+	}
+	return &llm.ChatResponse{Content: p.reviewContent, Model: "mock"}, nil
+}
+
+func (p *roleAwareProvider) Stream(_ context.Context, _ *llm.ChatRequest) (<-chan *llm.ChatChunk, error) {
+	ch := make(chan *llm.ChatChunk, 1)
+	ch <- &llm.ChatChunk{Content: p.reviewContent, Finish: true}
+	close(ch)
+	return ch, nil
+}
+func (p *roleAwareProvider) HealthCheck(_ context.Context) error { return nil }
+func (p *roleAwareProvider) Name() string                        { return "role-aware-mock" }
+
+const allPassRoleContract = `{"roles":[
+ {"role":"security","verdict":"pass","findings":[]},
+ {"role":"architecture","verdict":"pass","findings":[]},
+ {"role":"compliance","verdict":"pass","findings":[]},
+ {"role":"cost","verdict":"pass","findings":[]},
+ {"role":"red_team","verdict":"pass","findings":[]}
+]}`
+
+const originalCodeForFixTests = "package main\n\nfunc main() {}\n"
+
+// D1: a failing validation pipeline must not duplicate the scan findings that
+// are already in the report.
+func TestRun_PipelineFailureDoesNotDuplicateScanFindings(t *testing.T) {
+	const scanFP = "stub-critical-fingerprint"
+	engine := scanner.NewEngine(&findingAnalyzer{findings: criticalFinding()})
+	valPipeline := NewPipeline(nil, nil, nil, nil)
+	szp := NewShiftZeroPipeline(nil, engine, nil, nil, nil, nil, valPipeline)
+
+	report, err := szp.Run(context.Background(), &ReviewRequest{
+		Prompt:   "Build a payment processing API that stores card data",
+		Code:     originalCodeForFixTests,
+		Language: "go",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	scanCount, pipelineReasonCount := 0, 0
+	seen := make(map[string]int)
+	for _, f := range report.DeterministicFindings {
+		seen[f.Fingerprint]++
+		if f.Fingerprint == scanFP {
+			scanCount++
+		}
+		if strings.HasPrefix(f.RuleID, "pipeline-reason-") {
+			pipelineReasonCount++
+		}
+	}
+	if scanCount != 1 {
+		t.Fatalf("scan finding fingerprint appears %d times, want exactly 1; findings: %+v", scanCount, report.DeterministicFindings)
+	}
+	if pipelineReasonCount == 0 {
+		t.Fatal("expected pipeline-derived reason findings to be present")
+	}
+	for fp, n := range seen {
+		if n > 1 && fp == scanFP {
+			t.Errorf("duplicate fingerprint %q (%d times)", fp, n)
+		}
+	}
+}
+
+// D2a: the security fix prompt must carry the original developer prompt.
+func TestRunSecurityFix_ThreadsOriginalPrompt(t *testing.T) {
+	const intent = "UNIQUE_ORIGINAL_INTENT_TOKEN"
+	provider := &roleAwareProvider{
+		reviewContent: allPassRoleContract,
+		fixContent:    "package main\n\nfunc fixed() { /* patched */ }\n",
+	}
+	router := newHealthyRouter(t, provider)
+	engine := scanner.NewEngine(&findingAnalyzer{findings: criticalFinding()})
+	szp := NewShiftZeroPipeline(router, engine, nil, nil, nil, nil, nil)
+
+	if _, err := szp.Run(context.Background(), &ReviewRequest{
+		Prompt: intent, Code: originalCodeForFixTests, Language: "go",
+	}); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	provider.mu.Lock()
+	seen := provider.fixPromptSeen
+	provider.mu.Unlock()
+	if seen == "" {
+		t.Fatal("security fix call never happened")
+	}
+	if !strings.Contains(seen, intent) {
+		t.Errorf("fix prompt missing original prompt %q: %s", intent, seen)
+	}
+	if !strings.Contains(seen, "PRESERVE THIS INTENT") {
+		t.Errorf("fix prompt missing preserve-intent instruction: %s", seen)
+	}
+}
+
+// D2b: an empty/whitespace fix must not erase the previous answer.
+func TestRun_EmptyFixKeepsPreviousOutput(t *testing.T) {
+	provider := &roleAwareProvider{
+		reviewContent: fiveRoleContract,
+		fixContent:    " \n\t  \n",
+	}
+	router := newHealthyRouter(t, provider)
+	engine := scanner.NewEngine(&findingAnalyzer{findings: criticalFinding()})
+	szp := NewShiftZeroPipeline(router, engine, nil, nil, nil, nil, nil)
+
+	report, err := szp.Run(context.Background(), &ReviewRequest{
+		Prompt: "build a payment api", Code: originalCodeForFixTests, Language: "go",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if report.Retries != 0 {
+		t.Errorf("retries = %d, want 0 (no fix was accepted)", report.Retries)
+	}
+	if report.FinalOutput != originalCodeForFixTests {
+		t.Errorf("FinalOutput was overwritten: %q", report.FinalOutput)
+	}
+	if report.MainLLMResponse != originalCodeForFixTests {
+		t.Errorf("MainLLMResponse was overwritten: %q", report.MainLLMResponse)
+	}
+
+	foundEvidence := false
+	for _, e := range report.Evidence {
+		if e.Source == "revalidation" && e.Verdict == "fail" && strings.Contains(e.Detail, "empty or unreasonably short") {
+			foundEvidence = true
+		}
+	}
+	if !foundEvidence {
+		t.Errorf("missing degraded/fail revalidation evidence: %+v", report.Evidence)
+	}
+	foundDegraded := false
+	for _, d := range report.Degraded {
+		if strings.HasPrefix(d, "security_fix_empty_or_short:") {
+			foundDegraded = true
+		}
+	}
+	if !foundDegraded {
+		t.Errorf("missing security_fix degraded entry: %v", report.Degraded)
+	}
+}
+
+// D2c: a run whose last revalidation still has critical findings must not be
+// reported as a pass, even when every initial reviewer said pass.
+func TestRun_VerdictNotPassWhenFinalScanStillCritical(t *testing.T) {
+	provider := &roleAwareProvider{
+		reviewContent: allPassRoleContract,
+		fixContent:    "package main\n\nfunc fixed() { /* security patch applied */ }\n",
+	}
+	router := newHealthyRouter(t, provider)
+	engine := scanner.NewEngine(&findingAnalyzer{findings: criticalFinding()})
+	szp := NewShiftZeroPipeline(router, engine, nil, nil, nil, nil, nil)
+
+	report, err := szp.Run(context.Background(), &ReviewRequest{
+		Prompt: "build a payment api", Code: originalCodeForFixTests, Language: "go",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if report.Retries != 2 {
+		t.Errorf("retries = %d, want 2", report.Retries)
+	}
+	if report.Verdict == "pass" {
+		t.Error("verdict must not be pass when final revalidation still has critical findings")
+	}
+	if report.Verdict != "fail" {
+		t.Errorf("verdict = %q, want fail", report.Verdict)
+	}
+	if !report.Scanned {
+		t.Error("reviewers did return verdicts; scanned should be true")
+	}
+}
+
+// The strict-verdict helper must never upgrade an incomplete review.
+func TestVerdictWithFindings_NoVerdictStaysIncomplete(t *testing.T) {
+	if got := verdictWithFindings("no_verdict", criticalFinding()); got != "no_verdict" {
+		t.Errorf("verdict = %q, want no_verdict", got)
+	}
+	if got := verdictWithFindings("pass", criticalFinding()); got != "fail" {
+		t.Errorf("verdict = %q, want fail", got)
+	}
+	medium := []scanner.Finding{{Severity: scanner.SeverityMedium}}
+	if got := verdictWithFindings("pass", medium); got != "warn" {
+		t.Errorf("verdict = %q, want warn", got)
+	}
+	if got := verdictWithFindings("fail", nil); got != "fail" {
+		t.Errorf("verdict = %q, want fail", got)
 	}
 }

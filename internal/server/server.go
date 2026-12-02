@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -20,7 +22,9 @@ import (
 	"github.com/vigilagent/vigilagent/internal/costintel"
 	"github.com/vigilagent/vigilagent/internal/database"
 	"github.com/vigilagent/vigilagent/internal/email"
+	"github.com/vigilagent/vigilagent/internal/extraction"
 	"github.com/vigilagent/vigilagent/internal/featureflags"
+	"github.com/vigilagent/vigilagent/internal/ipfilter"
 	"github.com/vigilagent/vigilagent/internal/knowledge"
 	"github.com/vigilagent/vigilagent/internal/llm"
 	"github.com/vigilagent/vigilagent/internal/memory"
@@ -95,9 +99,15 @@ func New(cfg *config.Config) (*Server, error) {
 	srv.db = db
 
 	if db != nil {
-		if err := srv.runMigrations(); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("database migration failed: %w", err)
+		if runMigrationsOnStartup() {
+			slog.Warn("applying database migrations inline at startup",
+				"hint", "set VIGILAGENT_RUN_MIGRATIONS=false in production and run cmd/migrate before rolling out")
+			if err := srv.runMigrations(); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("database migration failed: %w", err)
+			}
+		} else {
+			slog.Info("inline migrations disabled (VIGILAGENT_RUN_MIGRATIONS=false); schema is expected to be migrated by cmd/migrate")
 		}
 		// Recover stuck tasks from previous crash
 		// #nosec context_leak: background context for long-running startup/worker/lifecycle code - no request context exists here
@@ -214,8 +224,21 @@ func New(cfg *config.Config) (*Server, error) {
 	rl := mw.NewRateLimiter(redisClient, 100, time.Minute)
 	authRL := mw.NewRateLimiter(redisClient, 10, time.Minute)
 
+	defaultModel := cfg.LLM.DefaultModel
+	if cfg.LLM.CustomKey != "" && cfg.LLM.CustomBaseURL != "" {
+		// Register the model price before the router snapshots AllPrices().
+		llm.RegisterCustomModel(cfg.LLM.CustomModel)
+		customModel := cfg.LLM.CustomModel
+		if customModel == "" {
+			customModel = llm.DefaultCustomModel
+		}
+		// A configured custom endpoint is the operator's chosen provider:
+		// pin generation + analysis to it.
+		defaultModel = customModel
+	}
+
 	modelRouter := llm.NewModelRouter(&llm.RouterConfig{
-		DefaultModel:  cfg.LLM.DefaultModel,
+		DefaultModel:  defaultModel,
 		BudgetPerTask: cfg.LLM.BudgetPerTask,
 	})
 
@@ -263,6 +286,11 @@ func New(cfg *config.Config) (*Server, error) {
 		modelRouter.RegisterProvider("cohere", cohereProvider)
 		slog.Info("registered Cohere provider")
 	}
+	if cfg.LLM.CustomKey != "" && cfg.LLM.CustomBaseURL != "" {
+		customProvider := llm.NewOpenAIWithBaseURL(cfg.LLM.CustomKey, cfg.LLM.CustomBaseURL)
+		modelRouter.RegisterProvider(string(llm.ProviderCustom), customProvider)
+		slog.Info("registered custom OpenAI-compatible provider", "base_url", cfg.LLM.CustomBaseURL)
+	}
 
 	budgetMgr := cost.NewBudgetManager(conn, 0, cfg.LLM.BudgetPerTask)
 	var webhookEngine *webhook.Engine
@@ -283,6 +311,10 @@ func New(cfg *config.Config) (*Server, error) {
 	}
 	modelRouter.SetBudgetGuard(budgetMgr)
 	modelRouter.SetCache(llm.NewInMemoryCache(time.Hour))
+	// Backend-credential entries get their own namespace so a BYOK request can
+	// never hit a completion produced with the deployment's keys (and vice
+	// versa). BYOK routers set their own namespace from the key hash.
+	modelRouter.SetCacheNamespace(llm.CacheNamespaceForKey(""))
 	slog.Info("router budget enforcement + response cache enabled", "budget_per_task", cfg.LLM.BudgetPerTask)
 
 	toolRegistry := tools.NewToolRegistry()
@@ -370,65 +402,78 @@ func New(cfg *config.Config) (*Server, error) {
 		slog.Warn("skill RAG: skipping DB setup (no database connection)")
 	}
 
+	// Unified middleware pipeline: built exactly once here, injected into the
+	// router, and closed from the server's cleanup chain. The scanner is the
+	// SAME engine instance the router uses, so /api/v1/middleware/process
+	// reports byte-identical findings whether it runs through the pipeline or
+	// the router-local fallback.
+	scanEngine := scanner.NewEngine(scanner.NewBuiltinAnalyzer())
+	midPipeline := mw.NewPipeline(mw.Deps{
+		Scanner:    scanEngine,
+		Extraction: extraction.NewEngine(),
+	}, mw.DefaultPipelineConfig())
+	prevCleanup := srv.cleanup
+	srv.cleanup = func() {
+		midPipeline.Close()
+		if prevCleanup != nil {
+			prevCleanup()
+		}
+	}
+	slog.Info("middleware pipeline wired",
+		"stages", len(mw.StageOrder()),
+		"scan", true,
+		"extraction", true)
+
 	opts := router.Options{
-		Config:          cfg,
-		DB:              db,
-		Redis:           rds,
-		NATS:            natsConn,
-		JWT:             jwtSvc,
-		APIKeys:         apiKeySvc,
-		APIAuth:         apiKeyAuth,
-		RateLimit:       rl,
-		AuthRateLimit:   authRL,
-		Users:           userRepo,
-		Orgs:            orgRepo,
-		Projects:        projectRepo,
-		Agents:          agentRepo,
-		Sessions:        sessionRepo,
-		Events:          eventRepo,
-		APIKeyRepo:      apiKeyRepo,
-		Tasks:           taskRepo,
-		Skills:          skillRepo,
-		Alerts:          alertRepo,
-		AgentExec:       agentExec,
-		LLMRouter:       modelRouter,
-		Memory:          memMgr,
-		Engine:          scanner.NewEngine(scanner.NewBuiltinAnalyzer()),
-		Requirements:    requirements.NewResolver(),
-		Validator:       schema.NewValidator(),
-		Compliance:      compliance.NewChecker(),
-		Knowledge:       knowledge.NewGraph(),
-		HITLQueue:       mw.NewHITLQueue(redisClient, 5*time.Minute), // shared with agent via hitlAdapter below
-		PlanRateLimiter: mw.NewPlanAwareRateLimiter(redisClient),
-		UsageMetering:   mw.NewUsageMeteringMiddleware(redisClient),
-		QuotaEnforcer:   mw.NewQuotaEnforcer(redisClient),
-		SkillEngine:     skillengine.NewEngine(),
-		Confidence:      confidence.NewEngine(),
-		AttackGraph:     attackgraph.NewEngine(),
-		Audit:           audit.NewEngine(audit.NewMemoryStore()),
-		Budget:          budgetMgr,
-		Webhook:         webhookEngine,
-		CostIntel:       costintel.NewEngine(),
-		Email:           verificationSvc,
-		FeatureFlags:    featureFlagMgr,
-		SkillRAG:        skillRAG,
+		Config:             cfg,
+		DB:                 db,
+		Redis:              rds,
+		NATS:               natsConn,
+		JWT:                jwtSvc,
+		APIKeys:            apiKeySvc,
+		APIAuth:            apiKeyAuth,
+		RateLimit:          rl,
+		AuthRateLimit:      authRL,
+		Users:              userRepo,
+		Orgs:               orgRepo,
+		Projects:           projectRepo,
+		Agents:             agentRepo,
+		Sessions:           sessionRepo,
+		Events:             eventRepo,
+		APIKeyRepo:         apiKeyRepo,
+		Tasks:              taskRepo,
+		Skills:             skillRepo,
+		Alerts:             alertRepo,
+		AgentExec:          agentExec,
+		LLMRouter:          modelRouter,
+		Memory:             memMgr,
+		Engine:             scanEngine,
+		Requirements:       requirements.NewResolver(),
+		Validator:          schema.NewValidator(),
+		Compliance:         compliance.NewChecker(),
+		MiddlewarePipeline: midPipeline,
+		Knowledge:          knowledge.NewGraph(),
+		HITLQueue:          mw.NewHITLQueue(redisClient, 5*time.Minute), // shared with agent via hitlAdapter below
+		PlanRateLimiter:    mw.NewPlanAwareRateLimiter(redisClient),
+		UsageMetering:      mw.NewUsageMeteringMiddleware(redisClient),
+		QuotaEnforcer:      mw.NewQuotaEnforcer(redisClient),
+		SkillEngine:        skillengine.NewEngine(),
+		Confidence:         confidence.NewEngine(),
+		AttackGraph:        attackgraph.NewEngine(),
+		Audit:              audit.NewEngine(audit.NewMemoryStore()),
+		Budget:             budgetMgr,
+		Webhook:            webhookEngine,
+		CostIntel:          costintel.NewEngine(),
+		Email:              verificationSvc,
+		FeatureFlags:       featureFlagMgr,
+		SkillRAG:           skillRAG,
 	}
 
-	var r *router.Router
-	if len(cfg.CORS.AllowedOrigins) > 0 {
-		r = router.NewWithMiddleware(opts, &router.MiddlewareConfig{
-			RequestID: true,
-			Timeout:   30 * time.Second,
-			CORS: &cors.Config{
-				AllowOrigins: cfg.CORS.AllowedOrigins,
-				AllowMethods: cfg.CORS.AllowedMethods,
-				AllowHeaders: cfg.CORS.AllowedHeaders,
-				MaxAge:       3600,
-			},
-		})
-	} else {
-		r = router.New(opts)
-	}
+	// Production always takes the middleware constructor. Previously the
+	// no-CORS branch fell back to router.New(opts) and the CORS branch passed a
+	// MiddlewareConfig with only RequestID/Timeout/CORS set, so IP filtering
+	// was never mounted and the two paths enforced different stacks.
+	r := router.NewWithMiddleware(opts, buildMiddlewareConfig(cfg))
 	srv.router = r
 
 	// Wire HITL queue into agent so tools requiring approval block until human decides.
@@ -506,6 +551,63 @@ func (s *Server) Router() *router.Router {
 	return s.router
 }
 
+// buildMiddlewareConfig assembles the router's middleware configuration from
+// the app config plus defaults. Every field maps to a layer that
+// internal/router/middleware_wiring.go actually mounts — no invented keys.
+//
+// Audit logging and JWT blacklist/revocation are not listed here: the router
+// builds them from its own Options.DB/Options.Redis inside
+// initSecurityDependencies and the shared hardening stack mounts them.
+func buildMiddlewareConfig(cfg *config.Config) *router.MiddlewareConfig {
+	// Generic request deadline. Keep the historical 30s, but never exceed the
+	// server write timeout, otherwise the graceful timeout response can no
+	// longer be written to the client. LLM-backed endpoints get their own
+	// bounded deadline inside setupResilienceMiddleware.
+	timeout := 30 * time.Second
+	if cfg.Server.WriteTimeout > 0 && cfg.Server.WriteTimeout < timeout {
+		timeout = cfg.Server.WriteTimeout
+	}
+
+	mcfg := &router.MiddlewareConfig{
+		RequestID: true,
+		Timeout:   timeout,
+		// IP allow/deny filtering. No config keys exist for lists yet, so use
+		// the default-open filter: mounting it makes the layer live (deny rules
+		// can be added at runtime) without changing behaviour for deployments
+		// that never configure it.
+		IPFilter: ipfilter.NewFilter(),
+	}
+
+	if len(cfg.CORS.AllowedOrigins) > 0 {
+		methods := cfg.CORS.AllowedMethods
+		if len(methods) == 0 {
+			methods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+		}
+		headers := cfg.CORS.AllowedHeaders
+		if len(headers) == 0 {
+			headers = []string{"Accept", "Authorization", "Content-Type", "X-API-Key", "X-Request-ID"}
+		}
+		mcfg.CORS = &cors.Config{
+			AllowOrigins:     cfg.CORS.AllowedOrigins,
+			AllowMethods:     methods,
+			AllowHeaders:     headers,
+			AllowCredentials: cfg.CORS.AllowCredentials,
+			MaxAge:           3600,
+		}
+	} else if cfg.Server.Env == "production" {
+		// Zero configured origins in production means "same-origin only", not
+		// "any origin". DefaultConfig() would emit Access-Control-Allow-Origin: *.
+		prod := cors.ProductionConfig(nil)
+		mcfg.CORS = &prod
+	} else {
+		// Development keeps the permissive default so local tooling works
+		// without a config file.
+		def := cors.DefaultConfig()
+		mcfg.CORS = &def
+	}
+	return mcfg
+}
+
 //lint:ignore U1000 asserted by server_test.go
 var version = "dev"
 
@@ -549,6 +651,28 @@ func (s *Server) runMigrations() error {
 	}
 	// #nosec context_leak: background context for long-running startup/worker/lifecycle code - no request context exists here
 	return database.Migrate(context.Background(), s.db.Pool, migrationsDir)
+}
+
+// runMigrationsOnStartup reports whether the API should apply pending
+// migrations in-process.
+//
+// Default is true so `go run ./cmd/api` still bootstraps a fresh development
+// database. Production deployments set VIGILAGENT_RUN_MIGRATIONS=false and run
+// cmd/migrate as a separate Job/init step: every replica migrating at once
+// means N pods racing for the same advisory lock inside server.New(), where a
+// slow migration looks like a pod that never binds :8080.
+func runMigrationsOnStartup() bool {
+	raw := strings.TrimSpace(os.Getenv("VIGILAGENT_RUN_MIGRATIONS"))
+	if raw == "" {
+		return true
+	}
+	enabled, err := strconv.ParseBool(raw)
+	if err != nil {
+		slog.Warn("invalid VIGILAGENT_RUN_MIGRATIONS value, falling back to enabled",
+			"value", raw, "error", err)
+		return true
+	}
+	return enabled
 }
 
 // hitlAdapter bridges middleware.HITLQueue to agent.HITLSubmitter.

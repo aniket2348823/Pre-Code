@@ -113,54 +113,16 @@ func NewGraphWithDB(pool *pgxpool.Pool) *Graph {
 	return g
 }
 
-// ensureTables creates the knowledge graph tables if they don't exist.
+// ensureTables seeds the knowledge graph's default control rules.
+//
+// The kg_nodes / kg_edges / kg_control_rules tables, their indexes and the
+// pg_trgm extension are now owned by migrations/000001 + 000003. Runtime DDL
+// was removed: it ran on every process start, raced with migrations and used
+// unqualified vector/gin_trgm_ops names that broke under Supabase's
+// `extensions` schema. Only the data seed below remains here.
 func (g *Graph) ensureTables(ctx context.Context) error {
 	if g.pool == nil {
 		return nil
-	}
-
-	// Ensure pg_trgm extension for trigram search
-	if _, err := g.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm"); err != nil {
-		slog.Warn("failed to ensure pg_trgm extension", "error", err)
-	}
-
-	_, err := g.pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS kg_nodes (
-			id TEXT PRIMARY KEY,
-			type TEXT NOT NULL,
-			name TEXT NOT NULL,
-			project_id TEXT DEFAULT '',
-			attributes JSONB DEFAULT '{}',
-			embedding vector(1536),
-			created_at TIMESTAMPTZ DEFAULT NOW(),
-			updated_at TIMESTAMPTZ DEFAULT NOW()
-		);
-		CREATE INDEX IF NOT EXISTS idx_kg_nodes_project ON kg_nodes(project_id);
-		CREATE INDEX IF NOT EXISTS idx_kg_nodes_type ON kg_nodes(type);
-		CREATE INDEX IF NOT EXISTS idx_kg_nodes_name ON kg_nodes USING gin(name gin_trgm_ops);
-
-		CREATE TABLE IF NOT EXISTS kg_edges (
-			id SERIAL PRIMARY KEY,
-			from_node TEXT NOT NULL,
-			to_node TEXT NOT NULL,
-			relation TEXT NOT NULL,
-			confidence DOUBLE PRECISION DEFAULT 0.5,
-			project_id TEXT DEFAULT '',
-			created_at TIMESTAMPTZ DEFAULT NOW()
-		);
-		CREATE INDEX IF NOT EXISTS idx_kg_edges_from ON kg_edges(from_node);
-		CREATE INDEX IF NOT EXISTS idx_kg_edges_to ON kg_edges(to_node);
-
-		CREATE TABLE IF NOT EXISTS kg_control_rules (
-			id SERIAL PRIMARY KEY,
-			entity TEXT NOT NULL,
-			controls TEXT[] NOT NULL,
-			severity TEXT DEFAULT 'medium',
-			project_id TEXT DEFAULT ''
-		);
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to create knowledge graph tables: %w", err)
 	}
 
 	// Load default control rules if table is empty
@@ -386,10 +348,19 @@ func (g *Graph) ValidatePrompt(ctx context.Context, prompt string, code string, 
 		}
 	}
 
-	// Also check project-specific rules from DB if available
+	// Also check project-specific rules from DB if available, skipping
+	// rules already covered by default in-memory rules.
 	if g.pool != nil {
 		dbWarnings := g.checkDBRules(ctx, lower, projectID)
-		warnings = append(warnings, dbWarnings...)
+		existing := make(map[string]bool, len(warnings))
+		for _, w := range warnings {
+			existing[w.Entity+":"+w.Control] = true
+		}
+		for _, w := range dbWarnings {
+			if !existing[w.Entity+":"+w.Control] {
+				warnings = append(warnings, w)
+			}
+		}
 	}
 
 	return warnings

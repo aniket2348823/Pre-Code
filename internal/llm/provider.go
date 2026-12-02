@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +34,13 @@ type ChatRequest struct {
 	Temperature float64
 	Tools       []ToolDef
 	System      string
+	// Namespace isolates the response-cache entry from other callers that send
+	// an otherwise identical request. Empty means "no namespace" and preserves
+	// the historical cache-key behaviour. Callers that share one cache across
+	// tenants or API keys (BYOK in internal/proxy and internal/router) MUST set
+	// this to a stable per-tenant/per-key value, otherwise one tenant can be
+	// served another tenant's cached completion.
+	Namespace string
 }
 
 // ChatResponse represents a response from an LLM.
@@ -54,6 +62,11 @@ type ChatChunk struct {
 	ToolCalls  []ToolCall
 	StopReason string
 	Finish     bool
+	// Error is non-empty only on the terminal chunk of a stream that was
+	// truncated before completion. Consumers MUST treat a chunk with Error set
+	// as a failed stream, never as a normal end-of-stream: the response text
+	// they accumulated is incomplete.
+	Error string
 }
 
 // Message represents a chat message.
@@ -141,9 +154,16 @@ var PriceTable = map[string]ModelInfo{
 	// key is the EXACT model id NVIDIA's API expects (the meta/ prefix is part
 	// of the id — the router sends this string straight to /chat/completions).
 	"meta/llama-3.1-8b-instruct": {Name: "meta/llama-3.1-8b-instruct", Provider: "nvidia_nim", InputCostPer1K: 0.0001, OutputCostPer1K: 0.0001, MaxTokens: 8192, Capabilities: []string{"tools"}},
+	// Active NVIDIA NIM models (free on build.nvidia.com)
+	"nvidia/nemotron-3-nano-30b-a3b":        {Name: "nvidia/nemotron-3-nano-30b-a3b", Provider: "nvidia_nim", InputCostPer1K: 0, OutputCostPer1K: 0, MaxTokens: 32768, Capabilities: []string{"tools", "reasoning"}},
+	"nvidia/nemotron-3.5-lightning-30b-a3b": {Name: "nvidia/nemotron-3.5-lightning-30b-a3b", Provider: "nvidia_nim", InputCostPer1K: 0, OutputCostPer1K: 0, MaxTokens: 32768, Capabilities: []string{"tools", "reasoning"}},
+	"meta/llama-3.2-11b-vision-instruct":    {Name: "meta/llama-3.2-11b-vision-instruct", Provider: "nvidia_nim", InputCostPer1K: 0, OutputCostPer1K: 0, MaxTokens: 32768, Capabilities: []string{"tools", "vision"}},
 	// Cohere
 	"command-r-plus": {Name: "command-r-plus", Provider: "cohere", InputCostPer1K: 0.0015, OutputCostPer1K: 0.00225, MaxTokens: 8192, Capabilities: []string{"tools"}},
 	"command-r":      {Name: "command-r", Provider: "cohere", InputCostPer1K: 0.00015, OutputCostPer1K: 0.00015, MaxTokens: 8192, Capabilities: []string{"tools"}},
+	// Custom OpenAI-compatible endpoint (optional, configured via llm.custom_*).
+	// Modest price so the router can select it for the analysis pass.
+	"custom": {Name: "custom", Provider: "custom", InputCostPer1K: 0.001, OutputCostPer1K: 0.002, MaxTokens: 8192, Capabilities: []string{"tools", "vision", "reasoning"}},
 }
 
 // Task represents a task for model routing (canonical definition).
@@ -199,7 +219,10 @@ type ModelRouter struct {
 	prices          map[string]ModelInfo
 	cache           ResponseCache
 	budget          BudgetGuard
-	mu              sync.RWMutex
+	// cacheNamespace marks cache entries written by this router. Needed when
+	// several routers with different credentials (BYOK keys) share one cache.
+	cacheNamespace string
+	mu             sync.RWMutex
 }
 
 // RouterConfig holds routing configuration.
@@ -236,6 +259,31 @@ func (r *ModelRouter) SetCache(c ResponseCache) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cache = c
+}
+
+// SetCacheNamespace isolates the cache entries written by this router from
+// those written by routers using a different credential. Required when one
+// cache is shared: the gateway builds a per-request BYOK router over a shared
+// cache, so without a namespace user B can be served user A's completion.
+//
+// Use CacheNamespaceForKey so the raw API key never reaches a cache key.
+func (r *ModelRouter) SetCacheNamespace(ns string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cacheNamespace = ns
+}
+
+// cacheNamespaceFor returns the cache namespace for a task: the org when the
+// task is tenant-scoped, otherwise the router's credential namespace. Empty
+// on both keeps the historical key (single-tenant, single-credential).
+func (r *ModelRouter) cacheNamespaceFor(task *Task) string {
+	if task != nil && task.OrgID != "" {
+		return "org:" + task.OrgID
+	}
+	r.mu.RLock()
+	ns := r.cacheNamespace
+	r.mu.RUnlock()
+	return ns
 }
 
 // SetBudgetGuard attaches budget enforcement to execution.
@@ -392,10 +440,14 @@ func (r *ModelRouter) rankCandidates(task *Task, healthy []string, complexity Co
 	estOutput := r.config.DefaultOutputTokens
 
 	var candidates []RoutingCandidate
+	seen := make(map[string]struct{}, len(prices))
 
 	// addCandidate appends a model when it is priced, served by a healthy
 	// registered provider, and satisfies the task's required capabilities.
 	addCandidate := func(model string) {
+		if _, dup := seen[model]; dup {
+			return
+		}
 		info, ok := prices[model]
 		if !ok {
 			return
@@ -412,6 +464,7 @@ func (r *ModelRouter) rankCandidates(task *Task, healthy []string, complexity Co
 		estCost := (float64(estInput)/1000.0)*info.InputCostPer1K +
 			(float64(estOutput)/1000.0)*info.OutputCostPer1K
 
+		seen[model] = struct{}{}
 		candidates = append(candidates, RoutingCandidate{
 			Provider:   info.Provider,
 			Model:      model,
@@ -430,16 +483,24 @@ func (r *ModelRouter) rankCandidates(task *Task, healthy []string, complexity Co
 		addCandidate(model)
 	}
 
-	// FALLBACK ONLY: when the complexity tier produced no viable candidate
-	// (e.g. a BYOK router registers just one provider whose models are not in
-	// the built-in tiers, or the deployment pins a custom provider), the
-	// configured default model (llm.default_model) is added so routing never
-	// dead-ends with "no healthy provider supports the task's requirements".
-	// It is deliberately NOT prepended in the normal case — tier-appropriate
-	// models must win so simple vs complex tasks still route to different
-	// cost tiers.
-	if len(candidates) == 0 && r.config.DefaultModel != "" && r.config.DefaultModel != task.TargetModel {
-		addCandidate(r.config.DefaultModel)
+	// The configured default model is a pin when this router serves a single
+	// provider (BYOK: one user key, one vendor, so its model must be usable
+	// even on tasks whose tier lists another vendor), and a last-resort
+	// fallback when the router is multi-provider. Injecting it unconditionally
+	// made a cheap pinned default beat the tier on every task, so hard tasks
+	// stopped costing more than easy ones.
+	//
+	// It goes through addCandidate rather than being prepended: prepending
+	// before the sort made the prepend dead code, and skipping the health
+	// check handed back a candidate for a provider already marked down, so
+	// Route() never failed and failover tried an unregistered provider.
+	if r.config.DefaultModel != "" {
+		r.mu.RLock()
+		singleProvider := len(r.providers) == 1
+		r.mu.RUnlock()
+		if singleProvider || len(candidates) == 0 {
+			addCandidate(r.config.DefaultModel)
+		}
 	}
 
 	// Cheapest first; break ties by higher confidence.
@@ -466,10 +527,14 @@ func supportsAll(info ModelInfo, required []string) bool {
 func (r *ModelRouter) getModelsForComplexity(c Complexity) []string {
 	switch {
 	case c <= 0.3:
-		return []string{"gpt-4o-mini", "claude-haiku-3.5", "gemini-2.0-flash"}
+		return []string{"gpt-4o-mini", "claude-haiku-3.5", "gemini-2.0-flash", "meta/llama-3.2-11b-vision-instruct"}
 	case c <= 0.6:
-		return []string{"claude-sonnet-4-20250514", "gpt-4o", "gemini-2.5-pro"}
+		return []string{"claude-sonnet-4-20250514", "gpt-4o", "gemini-2.5-pro", "nvidia/nemotron-3-nano-30b-a3b"}
 	case c <= 0.85:
+		// No free models here: rankCandidates sorts candidates cheapest-first
+		// within a tier, so a $0 model listed at this complexity silently
+		// outranks Opus for architecture/security work. Deployments that want
+		// a free model pin it via RouterConfig.DefaultModel instead.
 		return []string{"claude-opus-4", "gpt-4.5", "deepseek-r1"}
 	default:
 		return []string{"claude-opus-4", "gpt-4.5"}
@@ -580,6 +645,7 @@ func (r *ModelRouter) attempt(ctx context.Context, task *Task, opt FallbackOptio
 		Messages:  task.Messages,
 		System:    systemPrompt(task),
 		MaxTokens: r.maxTokensFor(opt.Model),
+		Namespace: r.cacheNamespaceFor(task),
 	}
 
 	// Cache lookup: a hit costs nothing and skips the provider entirely.
@@ -710,6 +776,10 @@ func (r *ModelRouter) StreamWithFailover(ctx context.Context, task *Task) (*Stre
 	return nil, fmt.Errorf("all providers failed to stream for task %s", task.ID)
 }
 
+// streamErrorEventTimeout bounds how long the stream wrapper waits to deliver a
+// terminal truncation event to a consumer that may have stopped reading.
+const streamErrorEventTimeout = time.Second
+
 // streamAttempt runs a single streaming try with circuit breaker, budget gating,
 // and cost recording.
 func (r *ModelRouter) streamAttempt(ctx context.Context, task *Task, opt FallbackOption) (<-chan *ChatChunk, error) {
@@ -732,6 +802,7 @@ func (r *ModelRouter) streamAttempt(ctx context.Context, task *Task, opt Fallbac
 		Messages:  task.Messages,
 		System:    systemPrompt(task),
 		MaxTokens: r.maxTokensFor(opt.Model),
+		Namespace: r.cacheNamespaceFor(task),
 	}
 
 	// Budget gate before spending.
@@ -757,24 +828,54 @@ func (r *ModelRouter) streamAttempt(ctx context.Context, task *Task, opt Fallbac
 		defer close(wrappedCh)
 		var content strings.Builder
 		finished := false
+		// dropped counts chunks the consumer never received. It stays zero
+		// unless the consumer's context is cancelled mid-stream, in which case
+		// the truncation is reported with an explicit terminal error chunk.
+		dropped := 0
+		var abortErr error
 	drainLoop:
 		for {
 			select {
 			case <-ctx.Done():
+				abortErr = ctx.Err()
 				break drainLoop
 			case chunk, ok := <-rawCh:
 				if !ok {
 					break drainLoop
 				}
 				content.WriteString(chunk.Content)
+				// Blocking send: every token — including the finish chunk — must
+				// reach the consumer. The only escape is consumer cancellation,
+				// which is reported as an explicit error event below instead of
+				// silently truncating the response.
 				select {
 				case wrappedCh <- chunk:
-				default:
+				case <-ctx.Done():
+					dropped++
+					abortErr = ctx.Err()
+					break drainLoop
 				}
 				if chunk.Finish {
 					finished = true
 					break drainLoop
 				}
+			}
+		}
+		if abortErr != nil {
+			// A truncated stream must never look like a clean end-of-stream.
+			// Emit a terminal error chunk. The wait is bounded so a consumer
+			// that abandoned the channel without reading cannot leak this
+			// goroutine or the provider's stream forever.
+			errChunk := &ChatChunk{
+				Finish:     true,
+				StopReason: "error",
+				Error:      fmt.Sprintf("stream aborted: %v (%d chunk(s) not delivered)", abortErr, dropped),
+			}
+			select {
+			case wrappedCh <- errChunk:
+			case <-time.After(streamErrorEventTimeout):
+				slog.Warn("llm stream: could not deliver truncation event",
+					"provider", opt.Provider, "model", opt.Model, "undelivered_chunks", dropped)
 			}
 		}
 		latency := time.Since(start)

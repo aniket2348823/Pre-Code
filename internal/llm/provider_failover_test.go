@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -399,3 +400,112 @@ func TestCircuitBreaker_HalfOpenProbeLimit(t *testing.T) {
 // --- Gemini buildGeminiContents edge cases ---
 
 // --- HealthCheck error paths ---
+
+// --- Streaming: no silent token loss ---
+
+// drainStream reads every chunk from ch, failing if the stream never closes.
+func drainStream(t *testing.T, ch <-chan *ChatChunk) []*ChatChunk {
+	t.Helper()
+	var got []*ChatChunk
+	for {
+		select {
+		case c, ok := <-ch:
+			if !ok {
+				return got
+			}
+			got = append(got, c)
+		case <-time.After(5 * time.Second):
+			t.Fatal("stream did not close")
+		}
+	}
+}
+
+// TestStreamAttempt_BlocksInsteadOfDropping overflows the wrapper's 32-slot
+// buffer and asserts every token — including the finish chunk — is delivered.
+// The previous non-blocking send silently dropped tokens 33+, so a long
+// response lost content and could even lose its finish chunk.
+func TestStreamAttempt_BlocksInsteadOfDropping(t *testing.T) {
+	r := NewModelRouter(nil)
+	r.RegisterProvider("openai", &countingProvider{name: "openai"})
+	r.healthMonitor.RecordSuccess("openai", time.Millisecond)
+
+	raw := make(chan *ChatChunk) // unbuffered: the producer really blocks
+	r.providers["openai"] = &streamProvider{name: "openai", ch: raw}
+
+	const tokens = 40 // > the wrapper's 32-slot buffer
+	var want strings.Builder
+	for i := 0; i < tokens; i++ {
+		want.WriteString(fmt.Sprintf("t%d,", i))
+	}
+	go func() {
+		defer close(raw)
+		for i := 0; i < tokens; i++ {
+			raw <- &ChatChunk{Content: fmt.Sprintf("t%d,", i)}
+		}
+		raw <- &ChatChunk{Finish: true}
+	}()
+
+	ch, err := r.streamAttempt(context.Background(), &Task{
+		ID: "t1", OrgID: "o1", Type: "formatting", Messages: []Message{{Role: "user", Content: "hi"}},
+	}, FallbackOption{Provider: "openai", Model: "gpt-4o-mini", EstCost: 0.001})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Let the producer overflow the wrapper buffer before anyone reads: with a
+	// dropping send this is where tokens disappear.
+	time.Sleep(100 * time.Millisecond)
+
+	got := drainStream(t, ch)
+	if len(got) != tokens+1 {
+		t.Fatalf("expected %d chunks with no drops, got %d", tokens+1, len(got))
+	}
+	var content strings.Builder
+	for i := 0; i < tokens; i++ {
+		content.WriteString(got[i].Content)
+	}
+	if content.String() != want.String() {
+		t.Errorf("token loss: got %q, want %q", content.String(), want.String())
+	}
+	last := got[len(got)-1]
+	if !last.Finish {
+		t.Error("finish chunk was dropped")
+	}
+	if last.Error != "" {
+		t.Errorf("clean stream must not carry an error event: %q", last.Error)
+	}
+}
+
+// TestStreamAttempt_CancellationEmitsExplicitErrorEvent asserts a truncated
+// stream ends with an explicit terminal error chunk instead of looking like a
+// normal end-of-stream.
+func TestStreamAttempt_CancellationEmitsExplicitErrorEvent(t *testing.T) {
+	r := NewModelRouter(nil)
+	r.RegisterProvider("openai", &countingProvider{name: "openai"})
+	r.healthMonitor.RecordSuccess("openai", time.Millisecond)
+
+	raw := make(chan *ChatChunk) // never delivers and never closes
+	r.providers["openai"] = &streamProvider{name: "openai", ch: raw}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := r.streamAttempt(ctx, &Task{
+		ID: "t1", OrgID: "o1", Type: "formatting", Messages: []Message{{Role: "user", Content: "hi"}},
+	}, FallbackOption{Provider: "openai", Model: "gpt-4o-mini", EstCost: 0.001})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	got := drainStream(t, ch)
+	if len(got) != 1 {
+		t.Fatalf("expected exactly 1 terminal chunk, got %d", len(got))
+	}
+	if !got[0].Finish || got[0].Error == "" {
+		t.Fatalf("expected a terminal error event, got %+v", got[0])
+	}
+	if !strings.Contains(got[0].Error, "stream aborted") {
+		t.Errorf("error event should name the abort, got %q", got[0].Error)
+	}
+}

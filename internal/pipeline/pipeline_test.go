@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/vigilagent/vigilagent/internal/compliance"
@@ -132,6 +133,29 @@ func TestPipeline_WithCodeAndEngine(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("expected static_analysis layer in results")
+	}
+}
+
+// TestPipeline_CanceledContextAborts asserts a cancelled context can never be
+// reported as a pass with zero layers executed.
+func TestPipeline_CanceledContextAborts(t *testing.T) {
+	p := newTestPipeline()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rep := p.Run(ctx, &Request{Description: "a static marketing homepage"})
+
+	if rep.Passed {
+		t.Fatal("aborted validation must not report Passed=true")
+	}
+	if !rep.Aborted {
+		t.Error("expected Aborted=true for a cancelled context")
+	}
+	if len(rep.Layers) != 0 {
+		t.Errorf("expected zero layers, got %d", len(rep.Layers))
+	}
+	if len(rep.Reasons) != 1 || !strings.Contains(rep.Reasons[0], "validation aborted: context canceled") {
+		t.Errorf("reasons = %v, want a validation-aborted reason", rep.Reasons)
 	}
 }
 

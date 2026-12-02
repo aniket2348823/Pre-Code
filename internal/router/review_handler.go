@@ -2,16 +2,64 @@ package router
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/vigilagent/vigilagent/internal/auth"
 	"github.com/vigilagent/vigilagent/internal/llm"
+	mw "github.com/vigilagent/vigilagent/internal/middleware"
 	"github.com/vigilagent/vigilagent/internal/pipeline"
 	"github.com/vigilagent/vigilagent/internal/telemetry"
 	"github.com/vigilagent/vigilagent/pkg/response"
 )
+
+// Error codes returned by the review endpoint's BYOK path.
+const (
+	// errCodeProviderMismatch means X-LLM-Provider contradicts the key prefix.
+	errCodeProviderMismatch = "provider_mismatch"
+	// errCodeProviderUnknown means neither the header nor the key prefix
+	// identified a provider. We never guess: a wrong guess ships the user's
+	// key to another vendor.
+	errCodeProviderUnknown = "provider_unknown"
+	// errCodeProviderConfig means the provider adapter could not be built.
+	errCodeProviderConfig = "provider_configuration_error"
+	// errCodeLLMUpstreamFailed means the pipeline failed while talking to an
+	// upstream provider. Detail stays in the server log only.
+	errCodeLLMUpstreamFailed = "LLM_UPSTREAM_FAILED"
+)
+
+// reviewErrorBody is the compact error envelope this endpoint returns. It
+// deliberately carries no upstream text: provider error bodies can echo a
+// truncated Authorization value back to the caller.
+type reviewErrorBody struct {
+	Code      string `json:"code"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+// writeReviewError emits {"error":{"code":"…","request_id":"…"}}.
+func writeReviewError(w http.ResponseWriter, status int, code, requestID string) {
+	response.JSON(w, status, map[string]reviewErrorBody{
+		"error": {Code: code, RequestID: requestID},
+	})
+}
+
+// reviewRequestID returns the request ID used for support correlation. It
+// creates one when the request did not pass through requestid.Middleware so
+// the envelope always carries an identifier.
+func reviewRequestID(req *http.Request) string {
+	if id := mw.RequestIDFromContext(req.Context()); id != "" {
+		return id
+	}
+	if id := req.Header.Get(mw.RequestIDHeader); id != "" {
+		return id
+	}
+	return uuid.NewString()
+}
 
 // reviewHandler runs the full Shift-Zero pipeline:
 // Main LLM → Deterministic Engine → Parallel Reviewer LLMs → Evidence → Knowledge Graph → Skill Extraction → Confidence → Output
@@ -92,9 +140,30 @@ func (r *Router) reviewHandler(w http.ResponseWriter, req *http.Request) {
 	// sends an LLM provider key via this header, we create a temporary
 	// provider and register it on a per-request ModelRouter so the review
 	// pipeline uses the user's own key instead of the backend's configured keys.
+	//
+	// X-LLM-Provider is honoured: "sk-…" alone is ambiguous (OpenAI, DeepSeek
+	// and Mistral all issue it), so the prefix cannot be trusted to pick the
+	// vendor. A header that contradicts the key prefix is rejected rather than
+	// silently routed to the wrong provider — that would disclose the key.
 	llmRouter := r.llmRouter // default: use backend-configured router
-	if userKey := req.Header.Get("X-LLM-Key"); userKey != "" {
-		llmRouter = r.buildBYOKRouter(userKey)
+	if userKey := strings.TrimSpace(req.Header.Get("X-LLM-Key")); userKey != "" {
+		byok, code, err := r.buildBYOKRouterForProviderWithBaseURL(
+			userKey,
+			req.Header.Get("X-LLM-Model"),
+			req.Header.Get("X-LLM-Provider"),
+			req.Header.Get("X-LLM-Base-URL"),
+		)
+		if err != nil {
+			// #nosec log_injection: structured key-value logging; the key itself is never logged
+			slog.Warn("review: BYOK key rejected",
+				"error", err,
+				"code", code,
+				"request_id", mw.RequestIDFromContext(req.Context()),
+			)
+			writeReviewError(w, http.StatusBadRequest, code, "")
+			return
+		}
+		llmRouter = byok
 	}
 
 	// Reject if no LLM router available.
@@ -119,7 +188,16 @@ func (r *Router) reviewHandler(w http.ResponseWriter, req *http.Request) {
 
 	report, err := szp.Run(req.Context(), &input)
 	if err != nil {
-		response.InternalError(w, "review pipeline failed: "+err.Error())
+		// Upstream bodies are logged, never relayed: they can echo a truncated
+		// Authorization value back to the caller.
+		requestID := reviewRequestID(req)
+		// #nosec log_injection: structured key-value logging (no format-string interpolation of user input)
+		slog.Error("review pipeline failed",
+			"error", err,
+			"request_id", requestID,
+			"language", input.Language,
+		)
+		writeReviewError(w, http.StatusInternalServerError, errCodeLLMUpstreamFailed, requestID)
 		return
 	}
 
@@ -132,22 +210,85 @@ func (r *Router) reviewHandler(w http.ResponseWriter, req *http.Request) {
 }
 
 // buildBYOKRouter creates a temporary ModelRouter from a user-provided API key.
-// It auto-detects the provider from the key prefix and registers it.
-// The returned router is ephemeral and not cached.
-func (r *Router) buildBYOKRouter(apiKey string) *llm.ModelRouter {
-	provider := detectProviderFromKey(apiKey)
+// It auto-detects the provider from the key prefix and registers it. Callers
+// that have the X-LLM-Provider header should use buildBYOKRouterForProvider so
+// an explicit provider can override an ambiguous prefix (e.g. "sk-", which
+// both OpenAI and DeepSeek issue).
+//
+// Returns nil when the key cannot be attributed to a supported provider: an
+// unknown prefix must never fall back to OpenAI.
+func (r *Router) buildBYOKRouter(apiKey string, modelOverride string) *llm.ModelRouter {
+	router, _, err := r.buildBYOKRouterForProvider(apiKey, modelOverride, "")
+	if err != nil {
+		slog.Warn("BYOK: unusable key", "error", err)
+		return nil
+	}
+	return router
+}
+
+// buildBYOKRouterForProvider creates a temporary ModelRouter for a BYOK key.
+//
+// providerHeader is the value of X-LLM-Provider (may be empty). When present it
+// is authoritative, but it must agree with the key prefix when the prefix
+// identifies a provider: routing a DeepSeek/Mistral key to api.openai.com would
+// hand the user's credential to the wrong vendor. The second return value is
+// the client-facing error code; the error itself is for the server log.
+func (r *Router) buildBYOKRouterForProvider(apiKey, modelOverride, providerHeader string) (*llm.ModelRouter, string, error) {
+	return r.buildBYOKRouterForProviderWithBaseURL(apiKey, modelOverride, providerHeader, "")
+}
+
+// buildBYOKRouterForProviderWithBaseURL also accepts X-LLM-Base-URL. The URL is
+// honoured only for the custom OpenAI-compatible provider; a named vendor is
+// never redirected by a client-supplied URL.
+func (r *Router) buildBYOKRouterForProviderWithBaseURL(apiKey, modelOverride, providerHeader, baseURLHeader string) (*llm.ModelRouter, string, error) {
+	declared := normaliseProviderName(providerHeader)
+	detected := detectProviderFromKey(apiKey)
+	candidates := providersForKeyPrefix(apiKey)
+
+	var provider string
+	switch {
+	case declared != "":
+		if !isSupportedBYOKProvider(declared) {
+			return nil, errCodeProviderUnknown, fmt.Errorf(
+				"unsupported X-LLM-Provider %q (supported: %s)",
+				providerHeader, strings.Join(supportedBYOKProviders(), ", "))
+		}
+		if len(candidates) > 0 && !containsProvider(candidates, declared) {
+			return nil, errCodeProviderMismatch, fmt.Errorf(
+				"X-LLM-Provider %q does not match the key prefix (key looks like %s)",
+				providerHeader, strings.Join(candidates, " or "))
+		}
+		provider = declared
+	case detected == "" || detected == "unknown":
+		// No header and no recognizable prefix. Never guess a vendor.
+		return nil, errCodeProviderUnknown, errors.New(
+			"cannot determine the LLM provider from the key prefix; send X-LLM-Provider")
+	default:
+		provider = detected
+	}
+
+	// X-LLM-Base-URL is only meaningful for the custom provider. Never let it
+	// redirect a key intended for a named vendor.
+	baseURLHeader = strings.TrimSpace(baseURLHeader)
+	if baseURLHeader != "" {
+		if provider != "custom" {
+			slog.Warn("BYOK: ignoring X-LLM-Base-URL for non-custom provider")
+			baseURLHeader = ""
+		} else if err := llm.ValidateCustomBaseURL(baseURLHeader); err != nil {
+			return nil, errCodeProviderConfig, fmt.Errorf("invalid X-LLM-Base-URL: %w", err)
+		}
+	}
 
 	// The BYOK router's default model MUST belong to the user's provider.
-	// rankCandidates only considers models whose provider is registered on the
-	// router: with an NVIDIA key, only nvidia_nim is registered, so a hardcoded
-	// gpt-4o (provider=openai) default yields ZERO candidates and the pipeline
-	// fails with "no healthy provider supports the task's requirements" (the
-	// pipeline tasks don't set TargetModel, so the router default is the only
-	// guaranteed candidate). Prefer the backend's configured default model when
-	// it belongs to the same provider; otherwise fall back to a small model from
-	// that provider's catalog.
+	// Priority: explicit X-LLM-Model header > backend default > provider fallback.
 	defaultModel := defaultModelForProvider(provider)
-	if backend := r.llmRouter; backend != nil {
+	if modelOverride != "" {
+		// Client specified a model — use it if it's in the price table and
+		// belongs to the same provider; otherwise fall back to the provider default.
+		if info, ok := llm.LookupPrice(modelOverride); ok && info.Provider == provider {
+			defaultModel = modelOverride
+		}
+	} else if backend := r.llmRouter; backend != nil {
 		if m := backend.DefaultModel(); m != "" {
 			if info, ok := llm.LookupPrice(m); ok && info.Provider == provider {
 				defaultModel = m
@@ -159,6 +300,7 @@ func (r *Router) buildBYOKRouter(apiKey string) *llm.ModelRouter {
 		DefaultModel:  defaultModel,
 		BudgetPerTask: 5.00, // generous per-request budget for BYOK
 	})
+	router.SetCacheNamespace(llm.CacheNamespaceForKey(apiKey))
 
 	switch provider {
 	case "openai":
@@ -171,7 +313,7 @@ func (r *Router) buildBYOKRouter(apiKey string) *llm.ModelRouter {
 		p, err := llm.NewGemini(apiKey)
 		if err != nil {
 			slog.Warn("BYOK: failed to create Gemini provider", "error", err)
-			return router
+			return nil, errCodeProviderConfig, err
 		}
 		router.RegisterProvider("gemini", p)
 		slog.Info("BYOK: registered temporary Gemini provider")
@@ -190,13 +332,107 @@ func (r *Router) buildBYOKRouter(apiKey string) *llm.ModelRouter {
 	case "cohere":
 		router.RegisterProvider("cohere", llm.NewCohere(apiKey))
 		slog.Info("BYOK: registered temporary Cohere provider")
+	case "deepseek":
+		router.RegisterProvider("deepseek", llm.NewDeepSeek(apiKey))
+		slog.Info("BYOK: registered temporary DeepSeek provider")
+	case "custom":
+		baseURL := os.Getenv("VIGILAGENT_LLM_CUSTOM_BASE_URL")
+		if baseURLHeader != "" {
+			baseURL = strings.TrimRight(baseURLHeader, "/")
+		}
+		if baseURL == "" {
+			baseURL = llm.DefaultCustomBaseURL
+		}
+		if modelOverride != "" {
+			llm.RegisterCustomModel(modelOverride)
+		}
+		router.RegisterProvider("custom", llm.NewOpenAIWithBaseURL(apiKey, baseURL))
+		slog.Info("BYOK: registered temporary custom OpenAI-compatible provider")
 	default:
-		// Unknown key prefix — try OpenAI as default (most common)
-		router.RegisterProvider("openai", llm.NewOpenAI(apiKey))
-		slog.Info("BYOK: unknown key prefix, defaulting to OpenAI provider")
+		// Unreachable: provider is validated above. Kept as a guard so a new
+		// case cannot silently fall through to OpenAI.
+		return nil, errCodeProviderUnknown, fmt.Errorf("unsupported provider %q", provider)
 	}
 
-	return router
+	return router, "", nil
+}
+
+// byokProviderPrefixes maps documented key prefixes to their providers.
+// "sk-" appears twice on purpose: OpenAI and DeepSeek keys are identical in
+// shape, which is exactly why X-LLM-Provider exists.
+var byokProviderPrefixes = []struct {
+	prefix   string
+	provider string
+}{
+	{"sk-ant-", "anthropic"},
+	{"sk-or-", "openrouter"},
+	{"nvapi-", "nvidia_nim"},
+	{"AIza", "gemini"},
+	{"ms-", "mistral"},
+	{"gsk_", "groq"},
+	{"co-", "cohere"},
+	{"sk-", "openai"},
+	{"sk-", "deepseek"},
+}
+
+// providersForKeyPrefix returns every provider that issues keys with the
+// longest matching prefix. More than one result means the prefix alone cannot
+// identify the vendor.
+func providersForKeyPrefix(key string) []string {
+	longest := 0
+	for _, p := range byokProviderPrefixes {
+		if strings.HasPrefix(key, p.prefix) && len(p.prefix) > longest {
+			longest = len(p.prefix)
+		}
+	}
+	if longest == 0 {
+		return nil
+	}
+	var out []string
+	for _, p := range byokProviderPrefixes {
+		if len(p.prefix) == longest && strings.HasPrefix(key, p.prefix) {
+			out = append(out, p.provider)
+		}
+	}
+	return out
+}
+
+// normaliseProviderName lower-cases a provider name from a header and folds the
+// spellings clients actually send onto the canonical provider IDs.
+func normaliseProviderName(name string) string {
+	n := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "-", "_")
+	switch n {
+	case "google", "google_gemini", "gemini_google":
+		return "gemini"
+	case "nvidia", "nim":
+		return "nvidia_nim"
+	case "mistral_ai", "mistralai":
+		return "mistral"
+	case "open_ai":
+		return "openai"
+	case "open_router":
+		return "openrouter"
+	}
+	return n
+}
+
+// isSupportedBYOKProvider reports whether provider has a BYOK adapter.
+func isSupportedBYOKProvider(provider string) bool {
+	return containsProvider(supportedBYOKProviders(), provider)
+}
+
+// supportedBYOKProviders lists the providers a BYOK key can be routed to.
+func supportedBYOKProviders() []string {
+	return []string{"openai", "anthropic", "gemini", "openrouter", "mistral", "groq", "nvidia_nim", "cohere", "deepseek", "custom"}
+}
+
+func containsProvider(list []string, want string) bool {
+	for _, p := range list {
+		if p == want {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultModelForProvider returns a small, cheap model for the given provider
@@ -212,16 +448,20 @@ func defaultModelForProvider(provider string) string {
 	case "gemini":
 		return "gemini-2.0-flash"
 	case "nvidia_nim":
-		return "meta/llama-3.1-8b-instruct"
+		return "nvidia/nemotron-3.5-lightning-30b-a3b"
 	case "mistral":
 		return "mistral-small-latest"
 	case "groq":
 		return "llama-3.1-8b-instant"
 	case "cohere":
 		return "command-r"
+	case "deepseek":
+		return "deepseek-v4-flash"
 	case "openrouter":
 		// OpenRouter serves many providers; use a generic cheap model name.
 		return "gpt-4o-mini"
+	case "custom":
+		return llm.DefaultCustomModel
 	default:
 		return "gpt-4o-mini"
 	}

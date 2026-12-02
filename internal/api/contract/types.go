@@ -289,6 +289,35 @@ func (m MemoryType) Valid() bool {
 }
 
 // ---------------------------------------------------------------------------
+// Language — programming language filter for scan endpoints
+// ---------------------------------------------------------------------------
+
+// Language represents a programming language for analyzer filtering.
+type Language string
+
+const (
+	LanguageGo     Language = "go"
+	LanguagePython Language = "python"
+	LanguageRust   Language = "rust"
+	LanguageAll    Language = "all"
+)
+
+// AllLanguages returns every valid language value.
+func AllLanguages() []Language {
+	return []Language{LanguageGo, LanguagePython, LanguageRust, LanguageAll}
+}
+
+// Valid returns true when the language is one of the known values.
+func (l Language) Valid() bool {
+	for _, v := range AllLanguages() {
+		if l == v {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
 // Validation helpers
 // ---------------------------------------------------------------------------
 

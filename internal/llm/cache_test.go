@@ -30,6 +30,35 @@ func TestCacheKey_StableAndSensitive(t *testing.T) {
 	}
 }
 
+func TestCacheKey_NamespaceIsolation(t *testing.T) {
+	base := &ChatRequest{
+		Model:    "gpt-4o",
+		System:   "you are helpful",
+		Messages: []Message{{Role: "user", Content: "hello"}},
+	}
+	// An unset namespace preserves the legacy key exactly.
+	unset := *base
+	if CacheKey(base) != CacheKey(&unset) {
+		t.Fatal("unset namespace must not change the cache key")
+	}
+	// A set namespace must isolate BYOK/tenant entries from each other.
+	tenantA := *base
+	tenantA.Namespace = "tenant-a"
+	tenantB := *base
+	tenantB.Namespace = "tenant-b"
+	if CacheKey(base) == CacheKey(&tenantA) {
+		t.Fatal("cache key must change when a namespace is set")
+	}
+	if CacheKey(&tenantA) == CacheKey(&tenantB) {
+		t.Fatal("different namespaces must not share a cache key")
+	}
+	sameA := *base
+	sameA.Namespace = "tenant-a"
+	if CacheKey(&tenantA) != CacheKey(&sameA) {
+		t.Fatal("same namespace must produce a stable key")
+	}
+}
+
 func TestInMemoryCache_HitMissAndCostZeroing(t *testing.T) {
 	c := NewInMemoryCache(time.Minute)
 	key := "k1"

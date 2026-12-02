@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
-	"unicode"
 
 	"github.com/vigilagent/vigilagent/internal/llm"
 	"github.com/vigilagent/vigilagent/internal/tools"
@@ -60,6 +60,7 @@ type Agent struct {
 	memory        MemoryStore
 	tokenCallback TokenCallback
 	hitlQueue     HITLSubmitter
+	hitlMu        sync.Mutex // protects HITL checkpoint operations
 }
 
 // NewAgent creates a new agent with the given dependencies.
@@ -192,9 +193,12 @@ func (a *Agent) ExecuteTask(ctx context.Context, task *Task) (*TaskResult, error
 				continue
 			}
 
+			// Protect HITL checkpoint creation and transition with mutex
+			a.hitlMu.Lock()
 			if a.hitlQueue != nil {
 				approved := a.waitHITLDecision(ctx, task, i, step)
 				if !approved {
+					a.hitlMu.Unlock()
 					slog.Info("agent: HITL rejected, stopping task", "task_id", task.ID, "step", i)
 					a.transition(task, EventStepFailed)
 					return &TaskResult{
@@ -211,6 +215,7 @@ func (a *Agent) ExecuteTask(ctx context.Context, task *Task) (*TaskResult, error
 				slog.Info("agent: HITL auto-approved (no queue attached)", "task_id", task.ID, "step", i)
 				a.transition(task, EventHITLApproved)
 			}
+			a.hitlMu.Unlock()
 		}
 
 		slog.Info("agent: executing step", "task_id", task.ID, "step", i, "tool", step.Tool)
@@ -672,20 +677,16 @@ func truncate(s string, maxLen int) string {
 
 // estimateTokens estimates token count by counting words and multiplying by 1.3.
 func estimateTokens(s string) int {
-	words := 0
-	inWord := false
-	for _, r := range s {
-		if unicode.IsSpace(r) {
-			inWord = false
-		} else if !inWord {
-			inWord = true
-			words++
-		}
-	}
-	if words == 0 {
+	if len(s) == 0 {
 		return 0
 	}
-	return int(float64(words) * 1.3)
+	// Use ~4 characters per token (modern tokenizer heuristic for English text)
+	// This is more accurate than word-count * 1.3
+	tokens := len(s) / 4
+	if tokens == 0 {
+		return 1
+	}
+	return tokens
 }
 
 // waitHITLDecision submits a checkpoint to the HITL queue and blocks
@@ -706,11 +707,15 @@ func (a *Agent) waitHITLDecision(ctx context.Context, task *Task, stepIdx int, s
 
 	slog.Info("agent: submitting HITL checkpoint", "task_id", task.ID, "step", stepIdx, "checkpoint_id", entry.ID)
 
+	// Protect HITL submit and transition with mutex to prevent race conditions
+	// when multiple steps in a task require HITL.
+	a.hitlMu.Lock()
 	result, err := a.hitlQueue.Submit(ctx, entry)
 	if err != nil {
 		slog.Warn("agent: HITL submit failed, auto-rejecting", "error", err, "task_id", task.ID)
 		a.transition(task, EventHITLRejected)
 		task.Error = fmt.Sprintf("HITL failed: %v", err)
+		a.hitlMu.Unlock()
 		return false
 	}
 
@@ -718,16 +723,19 @@ func (a *Agent) waitHITLDecision(ctx context.Context, task *Task, stepIdx int, s
 	case "approve":
 		slog.Info("agent: HITL approved", "task_id", task.ID, "step", stepIdx)
 		a.transition(task, EventHITLApproved)
+		a.hitlMu.Unlock()
 		return true
 	case "reject":
 		slog.Info("agent: HITL rejected", "task_id", task.ID, "step", stepIdx)
 		a.transition(task, EventHITLRejected)
 		task.Error = "rejected by human"
+		a.hitlMu.Unlock()
 		return false
 	default:
 		slog.Warn("agent: HITL unknown status, auto-rejecting", "status", result.Status, "task_id", task.ID)
 		a.transition(task, EventHITLRejected)
 		task.Error = fmt.Sprintf("unknown HITL status: %s", result.Status)
+		a.hitlMu.Unlock()
 		return false
 	}
 }

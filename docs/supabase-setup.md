@@ -1,105 +1,120 @@
-# Supabase Setup Guide for VigilAgent
+# Supabase Setup (Postgres) for VigilAgent
 
-## Prerequisites
-- A Supabase account (https://supabase.com)
-- Your Supabase project created
+The backend uses **Postgres directly** (`VIGILAGENT_DATABASE_*`). Supabase's
+REST/Auth keys are only needed if you separately use the Supabase client.
 
-## Step 1: Get Your Credentials
+Project ref for this repo: `iimkxdpeqjlgipydgqgn`
 
-1. Go to **Supabase Dashboard** → **Settings** → **Database**
-2. Find your **Connection string** (URI format)
-3. Copy the values you need:
-   - **Host**: `db.XXXX.supabase.co`
-   - **Password**: Your database password (set during project creation)
+**Permanent working connection (session pooler, region `ap-northeast-1`):**
+```
+VIGILAGENT_DATABASE_URL=postgresql://postgres.iimkxdpeqjlgipydgqgn:<PASSWORD>@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres
+```
+> Direct host `db.iimkxdpeqjlgipydgqgn.supabase.co` does not resolve on free tier. Use session pooler.
 
-## Step 2: Enable pgvector Extension
+---
 
-### Option A: Via Dashboard (Recommended)
-1. Go to **Database** → **Extensions**
-2. Search for **"vector"**
-3. Toggle it **ON**
+## 1. Where to get the connection details
 
-### Option B: Via SQL Editor
-```sql
--- Run this in Supabase SQL Editor
-CREATE EXTENSION IF NOT EXISTS vector;
+1. Open the project: <https://supabase.com/dashboard/project/iimkxdpeqjlgipydgqgn>
+2. Click **Connect** → **Connection string** → **URI**.
+3. Copy the **Session pooler** URI (not Direct, not Transaction). It looks like:
+   ```
+   postgresql://postgres.iimkxdpeqjlgipydgqgn:<PASSWORD>@aws-0-<region>.pooler.supabase.com:5432/postgres
+   ```
+
+**Password location:** Project Settings → Database → Database password → Reset.
+Resetting disconnects existing clients but is safe. The password is not the
+same as the anon/publishable API key.
+
+**Port facts:**
+| Mode | Port | Use for migrations? |
+|---|---|---|
+| Session pooler | 5432 | **Yes** |
+| Transaction pooler | 6543 | **No** (no session state / prepared statements) |
+
+> Direct host `db.iimkxdpeqjlgipydgqgn.supabase.co` does not resolve on free tier. Always use session pooler.
+
+---
+
+## 2. Apply the connection to `.env`
+
+`.env` expects one line (the session pooler URI with your password):
+
+```env
+VIGILAGENT_DATABASE_URL=postgresql://postgres.iimkxdpeqjlgipydgqgn:<PASSWORD>@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres
 ```
 
-## Step 3: Run Migrations
+Helper that writes it (backs up `.env`, never echoes the password, rejects
+placeholders):
 
-Copy the content of each migration file and run it in **Supabase SQL Editor** in order:
-
-### Migration 1: Core Schema
-```sql
--- Run: migrations/000001_init_schema.up.sql
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-CREATE EXTENSION IF NOT EXISTS "vector";
-
--- Users table
-CREATE TABLE IF NOT EXISTS users (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    email VARCHAR(255) UNIQUE NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    name VARCHAR(255),
-    avatar_url TEXT,
-    role VARCHAR(50) DEFAULT 'user' NOT NULL,
-    is_active BOOLEAN DEFAULT true NOT NULL,
-    last_login_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-    updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
-);
--- ... (copy full migration content from file)
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/use_supabase_uri.ps1 `
+  -Url 'postgresql://postgres.iimkxdpeqjlgipydgqgn:<PASSWORD>@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres'
 ```
 
-### Migration 2-4: Run in order
-- `000002_add_tasks_and_fix_schemas.up.sql`
-- `000003_add_performance_indexes.up.sql`
-- `000004_add_budget_usage.up.sql`
+Equivalent six-field form (only used when `VIGILAGENT_DATABASE_URL` is empty):
 
-## Step 4: Update Your Config
-
-### configs/config.yaml
-```yaml
-database:
-  host: db.YOUR-PROJECT-REF.supabase.co
-  port: 5432
-  user: postgres
-  password: YOUR-DATABASE-PASSWORD
-  name: postgres
-  sslmode: require  # Supabase requires SSL
-  max_open_conns: 25
-  max_idle_conns: 10
-  max_lifetime: 5m
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/use_supabase.ps1 -Password '<your-db-password>'
 ```
 
-### Or via Environment Variables
-```bash
-export VIGILAGENT_DATABASE_HOST=db.YOUR-PROJECT-REF.supabase.co
-export VIGILAGENT_DATABASE_PASSWORD=your-password
-export VIGILAGENT_DATABASE_SSLMODE=require
+---
+
+## 3. Verify
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_supabase.ps1
 ```
 
-## Step 5: Verify Connection
+This is **safe by default**: it applies pending up-migrations (idempotent) and
+runs a read-only schema check (`go run ./cmd/migrate check`) covering tables,
+the `vector` extension, RLS on key tables, and the `app_auth` functions.
 
-```bash
-# Test connection
-psql "postgresql://postgres:YOUR-PASSWORD@db.YOUR-PROJECT-REF.supabase.co:5432/postgres?sslmode=require"
+It never runs down-migrations unless you pass `-AllowDestructiveDown` **and**
+type the project ref to confirm — down migrations drop every application table.
 
-# Or run your app
-go run ./cmd/api
+---
+
+## 4. Manual checks
+
+```powershell
+go run ./cmd/migrate up      # apply pending migrations
+go run ./cmd/migrate check   # read-only schema check, non-zero on failure
+go run ./cmd/migrate version # current recorded version
+go run ./cmd/migrate status  # version + audit_logs presence
 ```
 
-## Troubleshooting
+`VIGILAGENT_RUN_MIGRATIONS=true` also applies migrations at API startup. In
+production set it to `false` and run `cmd/migrate up` once before rollout so
+replicas do not race for the advisory lock.
 
-### "connection refused"
-- Check your project is not paused (free tier pauses after inactivity)
-- Verify host and port are correct
+---
 
-### "SSL required"
-- Ensure `sslmode=require` is set in your connection string
+## 5. Troubleshooting
 
-### "pgvector not found"
-- Make sure you enabled the vector extension in Dashboard → Database → Extensions
+| Symptom | Cause / fix |
+|---|---|
+| `connection refused` | Project paused (free tier) — resume it in the dashboard. |
+| `ENOTFOUND tenant/user postgres.<ref> not found` | Using session pooler with wrong user format. For session pooler use `postgres.<ref>` as user. For direct connection use `postgres`. |
+| `FATAL: password authentication failed` | Wrong password, or pooler user must be `postgres.<ref>` (not `postgres`). |
+| Direct host unreachable (IPv6) | Use the session pooler host from section 1. |
+| `SSL required` | Set `VIGILAGENT_DATABASE_SSLMODE=require`. |
+| `pgvector not found` | Enable **vector** in Database → Extensions, or let migration `000001` create it. |
+| `prepared statement ... does not exist` | You are on the transaction pooler (6543). Use 5432. |
+| `password authentication failed` | Wrong password, or pooler user must be `postgres.<ref>`. |
+| Direct host unreachable (IPv6) | Use the session pooler host from section 1. |
+| `schema_migrations` empty but tables exist | The DB was created manually. Baseline it before running `up` (contact the maintainer); do not blindly re-run `000001`. |
 
-### "prepared statement" errors
-- If using transaction mode pooler (port 6543), disable prepared statements in your driver config
+---
+
+## 6. API keys (only for Supabase Auth/Storage/REST)
+
+From **Project Settings → API**:
+
+- **Project URL** → `SUPABASE_URL=https://iimkxdpeqjlgipydgqgn.supabase.co`
+- **Publishable key** (`sb_publishable_...`) → safe for clients
+- **Secret/service key** (`sb_secret_...`) → server only, never commit
+
+> The `SUPABASE_PUBLISHABLE_KEY` that shipped in this repo was a placeholder
+> (`YOUR_S…`) and has been removed. Add the real value only if you use the
+> Supabase client.

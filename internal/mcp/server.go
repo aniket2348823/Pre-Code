@@ -27,22 +27,33 @@ import (
 
 // Server is the VigilAgent MCP server.
 type Server struct {
-	apiURL     string
-	gatewayURL string // optional: separate gateway URL for /v1/provenance tools
-	apiKey     string
-	llmKey     string // optional: user's LLM key for BYOK via env var
-	client     *http.Client
-	mcpServer  *server.MCPServer
+	apiURL      string
+	gatewayURL  string // optional: separate gateway URL for /v1/provenance tools
+	apiKey      string
+	llmKey      string // optional: user's LLM key for BYOK via env var
+	llmModel    string // optional: model override for BYOK (e.g. nvidia/nemotron-3.5-lightning-30b-a3b)
+	llmProvider string // optional: provider override for BYOK (e.g. nvidia_nim)
+	client      *http.Client
+	mcpServer   *server.MCPServer
 }
 
 // NewServer creates a new VigilAgent MCP server.
 func NewServer(apiURL, apiKey, llmKey string) *Server {
+	return NewServerWithModel(apiURL, apiKey, llmKey, "", "")
+}
+
+// NewServerWithModel creates an MCP server with BYOK LLM key, model, and provider.
+// When model/provider are set, they are forwarded as X-LLM-Model / X-LLM-Provider
+// headers so the backend routes to the correct LLM without needing its own default.
+func NewServerWithModel(apiURL, apiKey, llmKey, llmModel, llmProvider string) *Server {
 	s := &Server{
-		apiURL: apiURL,
-		apiKey: apiKey,
-		llmKey: llmKey,
+		apiURL:      apiURL,
+		apiKey:      apiKey,
+		llmKey:      llmKey,
+		llmModel:    llmModel,
+		llmProvider: llmProvider,
 		client: &http.Client{
-			Timeout: 120 * time.Second, // review pipeline can be slow
+			Timeout: 360 * time.Second, // review pipeline can be slow (free-tier NIM models)
 		},
 	}
 	s.mcpServer = s.buildMCPServer()
@@ -78,7 +89,7 @@ func (s *Server) buildMCPServer() *server.MCPServer {
 	// Tool 1: vigil_verify — Full Shift-Zero pipeline
 	srv.AddTool(
 		mcp.NewTool("vigil_verify",
-			mcp.WithDescription("Run the full VigilAgent Shift-Zero verification pipeline. Pass code to verify, OR a prompt alone: with prompt-only, the Main LLM GENERATES the code first, then it is scanned by the deterministic engine and the 5 specialized LLM reviewers, and fixed. Returns the generated/verified code, findings, confidence score, reviewer verdicts, and fixed code. This is the middleware path that guarantees LLM output passes through VigilAgent's analysis layer."),
+			mcp.WithDescription("Run the full VigilAgent Shift-Zero verification pipeline. Pass code to verify, OR a prompt alone: with prompt-only, the Main LLM GENERATES the code first, then it is scanned by the deterministic engine and the 5 specialized LLM reviewers, and fixed. Returns the generated/verified code, findings, confidence score, reviewer verdicts, and fixed code. This is the middleware path that guarantees LLM output passes through VigilAgent's analysis layer. Output contract (stable JSON): {scan_id, status: complete|incomplete, incomplete, verdict, degraded: [reason], notice, findings: [{rule_id, engine, severity, line, message}], confidence: {grade, score 0.0-1.0, corroborated}, reviewers: [{name, role, verdict, findings}], code, summary}. If status is incomplete or degraded is non-empty the analysis did not finish: do not treat it as a pass."),
 			mcp.WithString("code",
 				mcp.Description("The source code to verify (optional — when empty, code is generated from the prompt)"),
 			),
@@ -362,11 +373,10 @@ func (s *Server) buildMCPServer() *server.MCPServer {
 // ─── Tool Handlers ───────────────────────────────────────────────────────
 
 func (s *Server) handleVerify(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	// MCP tool execution timeout: 90s — prompt-only verify now GENERATES code
-	// from the prompt first (main LLM), then runs the deterministic engine + 5
-	// LLM reviewers + up to 2 revalidation fix calls, so it is heavier than a
-	// code-only review.
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	// MCP tool execution timeout: 300s — the pipeline runs main LLM + 5 reviewers,
+	// and free-tier NIM models can take 2-5 minutes. The HTTP client also has a
+	// 300s timeout to match.
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 
 	code := req.GetString("code", "")
@@ -393,7 +403,15 @@ func (s *Server) handleVerify(ctx context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(fmt.Sprintf("VigilAgent review failed: %v", err)), nil
 	}
 
-	pretty, err := json.MarshalIndent(resp, "", "  ")
+	result, ok := resp.(map[string]interface{})
+	if !ok {
+		return mcp.NewToolResultError("VigilAgent review failed: unexpected backend response shape"), nil
+	}
+
+	// Stable output contract (see verifyResult): scan_id, status, verdict,
+	// degraded reasons, findings, confidence{grade,score,corroborated},
+	// reviewers, code, summary. Raw backend JSON is intentionally not dumped.
+	pretty, err := json.MarshalIndent(buildVerifyResult(result), "", "  ")
 	if err != nil {
 		return mcp.NewToolResultText(fmt.Sprintf("%v", resp)), nil
 	}
@@ -437,8 +455,8 @@ func (s *Server) handleScan(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 }
 
 func (s *Server) handleReview(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	// MCP tool execution timeout: 60s for LLM reviewer calls.
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	// MCP tool execution timeout: 180s for LLM reviewer calls (free-tier models can be slow).
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
 	code, _ := req.RequireString("code")
@@ -566,8 +584,9 @@ func (s *Server) handleImprove(ctx context.Context, req mcp.CallToolRequest) (*m
 	result, _ := resp.(map[string]interface{})
 	finalOutput, _ := result["final_output"].(string)
 	if finalOutput == "" {
-		// No improved output produced — surface the full report instead.
-		pretty, err := json.MarshalIndent(resp, "", "  ")
+		// No improved output produced — surface the stable verify-shaped report
+		// (including incomplete/degraded signals) instead of raw JSON.
+		pretty, err := json.MarshalIndent(buildVerifyResult(result), "", "  ")
 		if err != nil {
 			return mcp.NewToolResultText(fmt.Sprintf("%v", resp)), nil
 		}
@@ -580,6 +599,8 @@ func (s *Server) handleImprove(ctx context.Context, req mcp.CallToolRequest) (*m
 // formatImproveSummary renders the improved code with a confidence summary.
 func formatImproveSummary(result map[string]interface{}, finalOutput string) string {
 	var b strings.Builder
+	// A degraded run produced no trustworthy improvement — say so up front.
+	b.WriteString(incompleteNotice(reportStatusFrom(result)))
 	b.WriteString("## Improved Code\n\n```\n")
 	b.WriteString(finalOutput)
 	b.WriteString("\n```\n")
@@ -593,8 +614,8 @@ func formatImproveSummary(result map[string]interface{}, finalOutput string) str
 }
 
 func (s *Server) handleDualEngine(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	// MCP tool execution timeout: 60s for dual-engine analysis (LLM pass can be slow).
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	// MCP tool execution timeout: 180s for dual-engine analysis (LLM pass can be slow on free tier).
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
 	code, _ := req.RequireString("code")
@@ -602,7 +623,10 @@ func (s *Server) handleDualEngine(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError("code is required"), nil
 	}
 	language := req.GetString("language", "go")
-	apiKey := s.resolveLLMKey(req.GetString("api_key", ""))
+	// /api/v1/deep-analyze is deterministic-only: the backend ignores
+	// X-LLM-Key there. Never send it — a key on a route that discards it is
+	// pure credential exposure. Callers who passed one get a hint instead.
+	keySupplied := s.resolveLLMKey(req.GetString("api_key", "")) != ""
 
 	payload := map[string]interface{}{
 		"code":     code,
@@ -611,7 +635,7 @@ func (s *Server) handleDualEngine(ctx context.Context, req mcp.CallToolRequest) 
 
 	// Deep-analyze is a protected route mounted at /api/v1 (the bare /v1
 	// path 404s against the main API router).
-	resp, err := s.callBackendWithKey(ctx, "/api/v1/deep-analyze", payload, apiKey)
+	resp, err := s.callBackend(ctx, "/api/v1/deep-analyze", payload)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return mcp.NewToolResultError("VigilAgent dual-engine analysis timed out (60s limit)"), nil
@@ -622,15 +646,41 @@ func (s *Server) handleDualEngine(ctx context.Context, req mcp.CallToolRequest) 
 	// Machine clients (IDE extensions) pass format=json to receive the raw
 	// structured response; interactive clients get the human-readable summary.
 	if req.GetString("format", "text") == "json" {
-		pretty, err := json.MarshalIndent(resp, "", "  ")
+		pretty, err := json.MarshalIndent(attachDeterministicNote(resp, keySupplied), "", "  ")
 		if err != nil {
 			return mcp.NewToolResultText(fmt.Sprintf("%v", resp)), nil
 		}
 		return mcp.NewToolResultText(string(pretty)), nil
 	}
 
-	summary := formatDualEngineSummary(resp)
+	summary := formatDualEngineSummary(resp) + deterministicOnlyNote(keySupplied)
 	return mcp.NewToolResultText(summary), nil
+}
+
+// deterministicOnlyNote is the hint appended for callers who supplied an LLM
+// provider key to a deterministic-only route. It never contains key material.
+const deterministicOnlyNoteText = "deterministic-only; provider key is used by vigil_verify"
+
+// deterministicOnlyNote renders the hint for text output (empty when the
+// caller supplied no key).
+func deterministicOnlyNote(keySupplied bool) string {
+	if !keySupplied {
+		return ""
+	}
+	return "\n\nnote: " + deterministicOnlyNoteText
+}
+
+// attachDeterministicNote adds the same hint as a "note" field for JSON output.
+func attachDeterministicNote(resp interface{}, keySupplied bool) interface{} {
+	if !keySupplied {
+		return resp
+	}
+	result, ok := resp.(map[string]interface{})
+	if !ok {
+		return resp
+	}
+	result["note"] = deterministicOnlyNoteText
+	return result
 }
 
 // handleSuggest runs the review pipeline in suggestion mode and returns
@@ -678,6 +728,7 @@ func formatSuggestionsSummary(resp interface{}) string {
 
 	var out strings.Builder
 	out.WriteString("🛡️ VigilAgent Suggestions (accept or reject each)\n\n")
+	out.WriteString(incompleteNotice(reportStatusFrom(result)))
 
 	if confidence, ok := result["confidence"].(map[string]interface{}); ok {
 		out.WriteString(fmt.Sprintf("Confidence: **%v** (%v)\n\n", confidence["grade"], confidence["confidence"]))
@@ -721,7 +772,13 @@ func formatSuggestionsSummary(resp interface{}) string {
 			out.WriteString("\n")
 		}
 	} else {
-		out.WriteString("✅ No suggestions — the code passed the review.\n")
+		// Never claim a pass when the run was degraded: an empty suggestion
+		// list from a run whose reviewers did not execute proves nothing.
+		if notice := incompleteNotice(reportStatusFrom(result)); notice != "" {
+			out.WriteString("No suggestions were produced, but the analysis did not complete — treat this as unknown, not as a pass.\n")
+		} else {
+			out.WriteString("✅ No suggestions — the code passed the review.\n")
+		}
 	}
 
 	if summary, ok := result["summary"].(string); ok && summary != "" {
@@ -734,29 +791,30 @@ func formatSuggestionsSummary(resp interface{}) string {
 // handleAnalyzeDesignSecurity scans a design document before code generation
 // (spec section 7 — design-stage security gate).
 func (s *Server) handleAnalyzeDesignSecurity(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	// MCP tool execution timeout: 60s.
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	// MCP tool execution timeout: 180s.
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
 	design, _ := req.RequireString("design")
 	if design == "" {
 		return mcp.NewToolResultError("design is required"), nil
 	}
-	apiKey := s.resolveLLMKey(req.GetString("api_key", ""))
+	// Deterministic-only route: no X-LLM-Key (see handleDualEngine).
+	keySupplied := s.resolveLLMKey(req.GetString("api_key", "")) != ""
 
 	payload := map[string]interface{}{"code": design, "language": "design"}
-	resp, err := s.callBackendWithKey(ctx, "/api/v1/deep-analyze", payload, apiKey)
+	resp, err := s.callBackend(ctx, "/api/v1/deep-analyze", payload)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("VigilAgent design analysis failed: %v", err)), nil
 	}
-	return mcp.NewToolResultText(formatDualEngineSummary(resp)), nil
+	return mcp.NewToolResultText(formatDualEngineSummary(resp) + deterministicOnlyNote(keySupplied)), nil
 }
 
 // handleValidateGeneratedDiff extracts the added lines from a unified diff and
 // runs dual-engine analysis on them (spec: validate_generated_diff).
 func (s *Server) handleValidateGeneratedDiff(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	// MCP tool execution timeout: 60s.
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	// MCP tool execution timeout: 180s.
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
 	diff, _ := req.RequireString("diff")
@@ -768,14 +826,15 @@ func (s *Server) handleValidateGeneratedDiff(ctx context.Context, req mcp.CallTo
 		return mcp.NewToolResultText("✅ No added lines in this diff — nothing to scan."), nil
 	}
 	language := req.GetString("language", "")
-	apiKey := s.resolveLLMKey(req.GetString("api_key", ""))
+	// Deterministic-only route: no X-LLM-Key (see handleDualEngine).
+	keySupplied := s.resolveLLMKey(req.GetString("api_key", "")) != ""
 
 	payload := map[string]interface{}{"code": added, "language": language}
-	resp, err := s.callBackendWithKey(ctx, "/api/v1/deep-analyze", payload, apiKey)
+	resp, err := s.callBackend(ctx, "/api/v1/deep-analyze", payload)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("VigilAgent diff validation failed: %v", err)), nil
 	}
-	return mcp.NewToolResultText(formatDualEngineSummary(resp)), nil
+	return mcp.NewToolResultText(formatDualEngineSummary(resp) + deterministicOnlyNote(keySupplied)), nil
 }
 
 // handleVerifyProvenance checks a signed provenance record with the gateway's
@@ -981,6 +1040,14 @@ func (s *Server) doCall(ctx context.Context, baseURL, path string, payload inter
 	if llmKey != "" {
 		req.Header.Set("X-LLM-Key", llmKey)
 	}
+	// Forward BYOK model/provider overrides so the backend routes to the
+	// correct LLM instead of falling back to its own default model.
+	if s.llmModel != "" {
+		req.Header.Set("X-LLM-Model", s.llmModel)
+	}
+	if s.llmProvider != "" {
+		req.Header.Set("X-LLM-Provider", s.llmProvider)
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -1002,7 +1069,14 @@ func (s *Server) doCall(ctx context.Context, baseURL, path string, payload inter
 			slog.Warn("MCP: backend rejected BYOK LLM key (provider auth failure) — retrying without it", "path", path)
 			return s.doCall(ctx, baseURL, path, payload, "")
 		}
-		return nil, fmt.Errorf("backend returned %d: %s", resp.StatusCode, string(respBody))
+		// The upstream body is attacker/provider-influenced and is injected
+		// straight into the host agent's context, so it may carry provider
+		// error prose and key fragments. Keep it server-side (debug log) and
+		// surface only the status plus a short machine-readable error code.
+		slog.Debug("MCP: backend error response body",
+			"path", path, "status", resp.StatusCode,
+			"body", truncateForLog(string(respBody), 4096))
+		return nil, fmt.Errorf("backend error: %d (%s)", resp.StatusCode, backendErrorCode(resp.StatusCode, respBody))
 	}
 
 	var result interface{}
@@ -1013,10 +1087,512 @@ func (s *Server) doCall(ctx context.Context, baseURL, path string, payload inter
 	return result, nil
 }
 
+// truncateForLog clips s to at most max bytes for log output. The body is
+// logged server-side only; tool output must never contain it.
+func truncateForLog(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…(truncated)"
+}
+
+// backendErrorCode derives a short, machine-readable error code from a
+// non-200 upstream response. Only identifier-shaped tokens are accepted, so
+// provider prose (and anything resembling key material) can never leak into
+// the tool result: output is always "backend error: <status> (<code>)".
+func backendErrorCode(status int, body []byte) string {
+	var envelope struct {
+		Code  string      `json:"code"`
+		Error interface{} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err == nil {
+		if code := sanitizeErrorCode(envelope.Code); code != "" {
+			return code
+		}
+		switch e := envelope.Error.(type) {
+		case string:
+			if code := sanitizeErrorCode(e); code != "" {
+				return code
+			}
+		case map[string]interface{}:
+			for _, key := range []string{"code", "type"} {
+				if v, ok := e[key].(string); ok {
+					if code := sanitizeErrorCode(v); code != "" {
+						return code
+					}
+				}
+			}
+		}
+	}
+	return httpStatusErrorCode(status)
+}
+
+// sanitizeErrorCode accepts only identifier-shaped codes (AUTH_011,
+// invalid_request_error, rate_limit_exceeded). Anything with spaces, quotes,
+// dashes, or other provider prose is rejected, which also rules out key
+// fragments such as "sk-...".
+func sanitizeErrorCode(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 || len(s) > 64 {
+		return ""
+	}
+	for i, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		case r == '_', r >= '0' && r <= '9':
+			if i == 0 {
+				return "" // codes never start with a digit or underscore
+			}
+		default:
+			return ""
+		}
+	}
+	return s
+}
+
+// httpStatusErrorCode is the fallback when the upstream body carries no
+// usable code.
+func httpStatusErrorCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "bad_request"
+	case http.StatusUnauthorized:
+		return "unauthorized"
+	case http.StatusForbidden:
+		return "forbidden"
+	case http.StatusNotFound:
+		return "not_found"
+	case http.StatusConflict:
+		return "conflict"
+	case http.StatusRequestEntityTooLarge:
+		return "payload_too_large"
+	case http.StatusUnprocessableEntity:
+		return "unprocessable_entity"
+	case http.StatusTooManyRequests:
+		return "rate_limited"
+	case http.StatusInternalServerError:
+		return "internal_error"
+	case http.StatusBadGateway:
+		return "bad_gateway"
+	case http.StatusServiceUnavailable:
+		return "unavailable"
+	case http.StatusGatewayTimeout:
+		return "gateway_timeout"
+	default:
+		return "upstream_error"
+	}
+}
+
 // ─── Formatting Helpers ──────────────────────────────────────────────────
 
+// ─── Report Completeness ─────────────────────────────────────────────────
+//
+// A failed analysis must never read as a pass. The backend may report that the
+// deterministic scanner did not run (scanned=false), that no reviewer produced
+// a verdict (verdict="no_verdict"), or list reasons the run degraded
+// (degraded=[...]). Every review-shaped tool output surfaces that first.
+
+// reportStatus is the completeness view of a ReviewReport payload.
+type reportStatus struct {
+	scanned      bool // only meaningful when scannedKnown
+	scannedKnown bool
+	verdict      string
+	degraded     []string
+}
+
+// incomplete reports whether the analysis cannot be treated as a pass.
+func (r reportStatus) incomplete() bool {
+	if r.scannedKnown && !r.scanned {
+		return true
+	}
+	if strings.EqualFold(r.verdict, "no_verdict") {
+		return true
+	}
+	return len(r.degraded) > 0
+}
+
+// reportStatusFrom extracts completeness signals from a raw review response.
+func reportStatusFrom(result map[string]interface{}) reportStatus {
+	rs := reportStatus{}
+	if v, ok := result["scanned"]; ok {
+		if b, ok := v.(bool); ok {
+			rs.scanned, rs.scannedKnown = b, true
+		}
+	}
+	rs.verdict = mapString(result, "verdict")
+	rs.degraded = dedupeStrings(append(
+		stringList(result["degraded"]),
+		stringList(result["degraded_reasons"])...,
+	))
+	// Reviewer-level "no_verdict" is equivalent to a missing verdict.
+	if !strings.EqualFold(rs.verdict, "no_verdict") {
+		if reviewers, ok := result["reviewers"].([]interface{}); ok {
+			for _, r := range reviewers {
+				rev, _ := r.(map[string]interface{})
+				if strings.EqualFold(mapString(rev, "verdict"), "no_verdict") {
+					rs.verdict = "no_verdict"
+					break
+				}
+			}
+		}
+	}
+	return rs
+}
+
+// incompleteNotice renders the "not a pass" block, or "" for a complete run.
+func incompleteNotice(rs reportStatus) string {
+	if !rs.incomplete() {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("⚠️ Analysis incomplete — this is NOT a pass.\n")
+	if rs.scannedKnown && !rs.scanned {
+		b.WriteString("- The deterministic scanner did not run (scanned=false).\n")
+	}
+	if strings.EqualFold(rs.verdict, "no_verdict") {
+		b.WriteString("- No reviewer returned a verdict (verdict=no_verdict).\n")
+	}
+	if len(rs.degraded) > 0 {
+		b.WriteString("- Degraded reasons:\n")
+		for _, reason := range rs.degraded {
+			b.WriteString("  - " + reason + "\n")
+		}
+	}
+	return b.String()
+}
+
+// mapString reads a string field, tolerating non-string JSON scalars.
+func mapString(m map[string]interface{}, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+// mapInt reads an int field, tolerating JSON numbers and numeric strings.
+func mapInt(m map[string]interface{}, key string) int {
+	switch v := m[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+	case string:
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+// mapFloat reads a float field, tolerating JSON numbers and numeric strings.
+func mapFloat(m map[string]interface{}, key string) float64 {
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f
+		}
+	case string:
+		var f float64
+		if _, err := fmt.Sscanf(v, "%g", &f); err == nil {
+			return f
+		}
+	}
+	return 0
+}
+
+// stringList normalizes the shapes a JSON "list of reasons" can take: a bare
+// string, []string, []interface{}, or a map of reason->detail.
+func stringList(v interface{}) []string {
+	switch t := v.(type) {
+	case nil:
+		return nil
+	case string:
+		if strings.TrimSpace(t) == "" {
+			return nil
+		}
+		return []string{t}
+	case []string:
+		out := make([]string, 0, len(t))
+		for _, s := range t {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []interface{}:
+		out := make([]string, 0, len(t))
+		for _, item := range t {
+			switch e := item.(type) {
+			case string:
+				if strings.TrimSpace(e) != "" {
+					out = append(out, e)
+				}
+			case map[string]interface{}:
+				if reason := mapString(e, "reason"); reason != "" {
+					out = append(out, reason)
+				} else if detail := mapString(e, "detail"); detail != "" {
+					out = append(out, detail)
+				} else if msg := mapString(e, "message"); msg != "" {
+					out = append(out, msg)
+				}
+			default:
+				s := fmt.Sprintf("%v", e)
+				if strings.TrimSpace(s) != "" {
+					out = append(out, s)
+				}
+			}
+		}
+		return out
+	case map[string]interface{}:
+		out := make([]string, 0, len(t))
+		for k, val := range t {
+			out = append(out, fmt.Sprintf("%s: %v", k, val))
+		}
+		return out
+	}
+	return nil
+}
+
+// dedupeStrings preserves order while dropping empty and repeated reasons.
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// ─── vigil_verify Output Contract ────────────────────────────────────────
+//
+// vigil_verify used to dump the raw backend JSON. That is unstable for host
+// agents (Cursor renders it verbatim) and leaks every internal field. The
+// structs below are the documented, versioned shape:
+//
+//	{
+//	  "scan_id":    "scan_...",
+//	  "status":     "complete" | "incomplete",
+//	  "incomplete": false,
+//	  "verdict":    "pass" | "warn" | "fail" | "no_verdict" | "unknown",
+//	  "degraded":   ["reason", ...],
+//	  "notice":     "",                       // set when incomplete
+//	  "findings":   [{"rule_id","engine","severity","line","message"}],
+//	  "confidence": {"grade","score","corroborated"},
+//	  "reviewers":  [{"name","role","verdict","findings"}],
+//	  "code":       "final output / generated code",
+//	  "summary":    "human-readable backend summary"
+//	}
+//
+// "score" is 0.0–1.0. "corroborated" counts findings confirmed by more than
+// one engine (an LLM suggestion flagged corroborated, or a deterministic
+// finding reported by multiple analyzers).
+
+type verifyFinding struct {
+	RuleID   string `json:"rule_id"`
+	Engine   string `json:"engine"`
+	Severity string `json:"severity"`
+	Line     int    `json:"line"`
+	Message  string `json:"message"`
+}
+
+type verifyConfidence struct {
+	Grade        string  `json:"grade"`
+	Score        float64 `json:"score"`
+	Corroborated int     `json:"corroborated"`
+}
+
+type verifyReviewer struct {
+	Name     string   `json:"name"`
+	Role     string   `json:"role"`
+	Verdict  string   `json:"verdict"`
+	Findings []string `json:"findings"`
+}
+
+type verifyResult struct {
+	ScanID     string           `json:"scan_id"`
+	Status     string           `json:"status"`
+	Incomplete bool             `json:"incomplete"`
+	Verdict    string           `json:"verdict"`
+	Degraded   []string         `json:"degraded"`
+	Notice     string           `json:"notice"`
+	Findings   []verifyFinding  `json:"findings"`
+	Confidence verifyConfidence `json:"confidence"`
+	Reviewers  []verifyReviewer `json:"reviewers"`
+	Code       string           `json:"code"`
+	Summary    string           `json:"summary"`
+}
+
+// aggregateReviewerVerdict derives a report verdict from reviewer verdicts when
+// the backend sends no top-level verdict: fail > warn > pass, "unknown" when no
+// reviewer produced one. "unknown" is never rendered as a pass.
+func aggregateReviewerVerdict(result map[string]interface{}) string {
+	reviewers, ok := result["reviewers"].([]interface{})
+	if !ok || len(reviewers) == 0 {
+		return "unknown"
+	}
+	worst := 0 // 0 unknown, 1 pass, 2 warn, 3 fail
+	for _, r := range reviewers {
+		rev, _ := r.(map[string]interface{})
+		switch strings.ToLower(mapString(rev, "verdict")) {
+		case "fail":
+			worst = 3
+		case "warn":
+			if worst < 2 {
+				worst = 2
+			}
+		case "pass":
+			if worst < 1 {
+				worst = 1
+			}
+		}
+	}
+	switch worst {
+	case 3:
+		return "fail"
+	case 2:
+		return "warn"
+	case 1:
+		return "pass"
+	}
+	return "unknown"
+}
+
+// buildVerifyResult normalizes a raw /api/v1/review response into the stable
+// vigil_verify contract documented above.
+func buildVerifyResult(result map[string]interface{}) verifyResult {
+	rs := reportStatusFrom(result)
+
+	out := verifyResult{
+		ScanID:     mapString(result, "scan_id"),
+		Incomplete: rs.incomplete(),
+		Verdict:    rs.verdict,
+		Degraded:   rs.degraded,
+		Notice:     strings.TrimSpace(incompleteNotice(rs)),
+		Findings:   []verifyFinding{},
+		Reviewers:  []verifyReviewer{},
+		Code:       mapString(result, "final_output"),
+		Summary:    mapString(result, "summary"),
+	}
+	if out.ScanID == "" {
+		out.ScanID = mapString(result, "scanId")
+	}
+	if out.Degraded == nil {
+		out.Degraded = []string{} // stable shape: always an array
+	}
+	if out.Code == "" {
+		out.Code = mapString(result, "main_llm_response")
+	}
+	out.Status = "complete"
+	if out.Incomplete {
+		out.Status = "incomplete"
+	}
+	if out.Verdict == "" {
+		out.Verdict = aggregateReviewerVerdict(result)
+	}
+
+	// Deterministic findings first: these are the ones that must survive a
+	// degraded reviewer run.
+	corroborated := 0
+	if deterministic, ok := result["deterministic_findings"].([]interface{}); ok {
+		for _, f := range deterministic {
+			finding, _ := f.(map[string]interface{})
+			vf := verifyFinding{
+				RuleID:   mapString(finding, "rule_id"),
+				Engine:   mapString(finding, "engine"),
+				Severity: mapString(finding, "severity"),
+				Line:     mapInt(finding, "line"),
+				Message:  mapString(finding, "message"),
+			}
+			if vf.Engine == "" {
+				// scanner.Finding carries "analyzers"; the first analyzer is
+				// the engine that produced the finding.
+				if analyzers, ok := finding["analyzers"].([]interface{}); ok && len(analyzers) > 0 {
+					vf.Engine = fmt.Sprintf("%v", analyzers[0])
+				}
+			}
+			if vf.Engine == "" {
+				vf.Engine = "deterministic"
+			}
+			if analyzers, ok := finding["analyzers"].([]interface{}); ok && len(analyzers) > 1 {
+				corroborated++
+			}
+			out.Findings = append(out.Findings, vf)
+		}
+	}
+
+	// LLM suggestions are findings too (line-anchored, engine=llm).
+	if suggestions, ok := result["suggestions"].([]interface{}); ok {
+		for _, s := range suggestions {
+			item, _ := s.(map[string]interface{})
+			vf := verifyFinding{
+				RuleID:   mapString(item, "rule_id"),
+				Engine:   "llm",
+				Severity: mapString(item, "severity"),
+				Line:     mapInt(item, "line_start"),
+				Message:  mapString(item, "message"),
+			}
+			if vf.RuleID == "" {
+				vf.RuleID = mapString(item, "id")
+			}
+			if b, ok := item["corroborated"].(bool); ok && b {
+				corroborated++
+			}
+			out.Findings = append(out.Findings, vf)
+		}
+	}
+
+	if confidence, ok := result["confidence"].(map[string]interface{}); ok {
+		out.Confidence = verifyConfidence{
+			Grade:        mapString(confidence, "grade"),
+			Score:        mapFloat(confidence, "confidence"),
+			Corroborated: corroborated,
+		}
+	} else {
+		out.Confidence = verifyConfidence{Corroborated: corroborated}
+	}
+
+	if reviewers, ok := result["reviewers"].([]interface{}); ok {
+		for _, r := range reviewers {
+			rev, _ := r.(map[string]interface{})
+			out.Reviewers = append(out.Reviewers, verifyReviewer{
+				Name:     mapString(rev, "name"),
+				Role:     mapString(rev, "role"),
+				Verdict:  mapString(rev, "verdict"),
+				Findings: stringList(rev["findings"]),
+			})
+		}
+	}
+
+	return out
+}
+
 func formatReviewSummary(result map[string]interface{}) string {
+	rs := reportStatusFrom(result)
 	var out string
+
+	// A degraded run must be the first thing the host agent reads.
+	out += incompleteNotice(rs)
 
 	if confidence, ok := result["confidence"].(map[string]interface{}); ok {
 		grade := confidence["grade"]
@@ -1034,7 +1610,9 @@ func formatReviewSummary(result map[string]interface{}) string {
 			icon := "✅"
 			if verdict == "fail" {
 				icon = "❌"
-			} else if verdict == "warn" {
+			} else if verdict == "warn" || verdict == "no_verdict" {
+				// no_verdict means the reviewer never produced a judgement:
+				// never render it as a pass.
 				icon = "⚠️"
 			}
 			out += fmt.Sprintf("%s **%v**: %v\n", icon, name, verdict)
@@ -1072,7 +1650,11 @@ func formatReviewSummary(result map[string]interface{}) string {
 }
 
 func formatConfidenceSummary(result map[string]interface{}) string {
+	rs := reportStatusFrom(result)
 	var out string
+
+	// A degraded run cannot be scored as a pass.
+	out += incompleteNotice(rs)
 
 	if confidence, ok := result["confidence"].(map[string]interface{}); ok {
 		out += "## Confidence Score\n\n"
@@ -1112,6 +1694,13 @@ func formatDualEngineSummary(resp interface{}) string {
 	} else {
 		dualResult = result
 	}
+
+	// Degraded analysis is not a pass, even at grade A.
+	rs := reportStatusFrom(dualResult)
+	if !rs.incomplete() {
+		rs = reportStatusFrom(result)
+	}
+	out += incompleteNotice(rs)
 
 	// Header with grade and score
 	if grade, ok := dualResult["grade"].(string); ok {
@@ -1166,7 +1755,11 @@ func formatDualEngineSummary(resp interface{}) string {
 			}
 		}
 	} else {
-		out += "✅ No issues found. Code looks clean!\n"
+		if rs.incomplete() {
+			out += "No findings were returned, but the analysis did not complete — treat this as unknown, not as clean.\n"
+		} else {
+			out += "✅ No issues found. Code looks clean!\n"
+		}
 	}
 
 	out += "\n---\nPowered by VigilAgent Dual-Engine Analysis"

@@ -75,6 +75,70 @@ func HashPrompt(model, prompt string) string {
 	return hex.EncodeToString(h[:16])
 }
 
+// Key applies the configured key prefix to a raw key.
+//
+// Callers that build their own keys MUST pass them through Key before Put,
+// because GetByPrompt looks up KeyPrefix+HashPrompt(model, prompt). Storing
+// HashPrompt's output directly and reading via GetByPrompt silently never
+// matches — every lookup becomes a miss.
+func (c *ResponseCache) Key(raw string) string {
+	return c.config.KeyPrefix + raw
+}
+
+// GetByPromptKey returns the prefixed key GetByPrompt would use for the given
+// model and prompt, so callers can Put with the exact key later.
+func (c *ResponseCache) GetByPromptKey(model, prompt string) string {
+	return c.Key(HashPrompt(model, prompt))
+}
+
+// Peek returns a cached response without mutating LRU order, hit counters or
+// saved-cost statistics. It takes only the read lock, so hot read paths (dash
+// boards, probes, dry runs) do not serialize behind Get. TTL is still enforced.
+func (c *ResponseCache) Peek(key string) *CachedResponse {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	entry, ok := c.entries[key]
+	if !ok {
+		return nil
+	}
+	if time.Now().After(entry.ExpiresAt) {
+		return nil
+	}
+	cp := *entry
+	return &cp
+}
+
+// DeleteByTag removes every entry carrying the given tag and returns how many
+// were removed. Tags were previously write-only: Put stored them but nothing
+// could ever read or act on them, so invalidation by workflow/language was
+// impossible.
+func (c *ResponseCache) DeleteByTag(tag string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var victims []string
+	for key, entry := range c.entries {
+		for _, t := range entry.Tags {
+			if t == tag {
+				victims = append(victims, key)
+				break
+			}
+		}
+	}
+	for _, key := range victims {
+		c.deleteEntry(key)
+	}
+	return len(victims)
+}
+
+// Config returns a copy of the cache configuration.
+func (c *ResponseCache) Config() Config {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.config
+}
+
 // Get retrieves a cached response by key. Returns nil if not found or expired.
 func (c *ResponseCache) Get(key string) *CachedResponse {
 	c.mu.Lock() // write lock because we update LRU order and hit count
@@ -134,9 +198,12 @@ func (c *ResponseCache) Put(key, model, prompt, response string, tokensUsed int,
 		return
 	}
 
-	// Evict if at capacity
+	// Evict if at capacity. Expired entries are reclaimed first so a live LRU
+	// entry is never evicted while a dead one is still occupying the map.
 	for len(c.entries) >= c.config.MaxSize {
-		c.evictOldest()
+		if c.purgeExpiredLocked() == 0 {
+			c.evictOldest()
+		}
 	}
 
 	c.entries[key] = entry
@@ -167,7 +234,9 @@ func (c *ResponseCache) PutWithTTL(key, model, prompt, response string, tokensUs
 	}
 
 	for len(c.entries) >= c.config.MaxSize {
-		c.evictOldest()
+		if c.purgeExpiredLocked() == 0 {
+			c.evictOldest()
+		}
 	}
 
 	c.entries[key] = entry
@@ -229,18 +298,7 @@ func (c *ResponseCache) Clear() {
 func (c *ResponseCache) PurgeExpired() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	now := time.Now()
-	var expired []string
-	for key, entry := range c.entries {
-		if now.After(entry.ExpiresAt) {
-			expired = append(expired, key)
-		}
-	}
-	for _, key := range expired {
-		c.deleteEntry(key)
-	}
-	return len(expired)
+	return c.purgeExpiredLocked()
 }
 
 // Keys returns all non-expired keys.
@@ -277,6 +335,20 @@ func (c *ResponseCache) evictOldest() {
 	c.order = c.order[1:]
 	delete(c.entries, key)
 	c.stats.EvictionCount++
+}
+
+// purgeExpiredLocked drops expired entries without taking the lock. Returns how
+// many were removed (caller must hold lock).
+func (c *ResponseCache) purgeExpiredLocked() int {
+	now := time.Now()
+	removed := 0
+	for key, entry := range c.entries {
+		if now.After(entry.ExpiresAt) {
+			c.deleteEntry(key)
+			removed++
+		}
+	}
+	return removed
 }
 
 // moveToEnd moves a key to the end of LRU order (caller must hold lock).

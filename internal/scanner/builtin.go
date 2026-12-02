@@ -842,5 +842,41 @@ func builtinRules() []builtinRule {
 			fix:         "Use context.WithTimeout or rate limiters instead of sleep in handlers",
 			category:    "quality",
 		},
+		// ════════════════════════════════════════════════════════════════
+		// PROMPT INJECTION (adversarial LLM manipulation patterns)
+		// These detect common prompt injection attempts in code/comments.
+		// ════════════════════════════════════════════════════════════════
+		{
+			name:        "prompt_injection_ignore_instructions",
+			description: "Potential prompt injection — instruction override pattern in code or comments",
+			severity:    SeverityHigh,
+			pattern:     regexp.MustCompile(`(?i)(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|earlier|preceding)\s+(?:instructions|prompts|rules|guidelines|constraints|directives)`),
+			fix:         "Remove prompt injection patterns from code; these may manipulate LLM-based tools",
+			category:    "prompt_injection",
+		},
+		{
+			name:        "prompt_injection_system_prompt_leak",
+			description: "Potential prompt injection — system prompt extraction attempt",
+			severity:    SeverityHigh,
+			pattern:     regexp.MustCompile(`(?i)(?:reveal|show|display|print|output|return|expose|leak)\s+(?:your\s+)?(?:system\s+prompt|initial\s+prompt|instructions|rules|constraints|configuration)`),
+			fix:         "Remove prompt injection patterns; system prompt extraction undermines security controls",
+			category:    "prompt_injection",
+		},
+		{
+			name:        "prompt_injection_role_hijack",
+			description: "Potential prompt injection — role/persona override attempt",
+			severity:    SeverityMedium,
+			pattern:     regexp.MustCompile(`(?i)(?:you\s+are\s+now|act\s+as|pretend\s+to\s+be|roleplay\s+as|simulate\s+being|from\s+now\s+on\s+you\s+are|new\s+instructions:)`),
+			fix:         "Remove role hijacking patterns; these may manipulate AI code review tools",
+			category:    "prompt_injection",
+		},
+		{
+			name:        "prompt_injection_output_manipulation",
+			description: "Potential prompt injection — output manipulation or delimiter escape",
+			severity:    SeverityMedium,
+			pattern:     regexp.MustCompile(`(?i)(?:\]\]|<\/?(?:output|response|answer|result|code)>)|(?:---+\s*(?:END|STOP|BEGIN)\s+(?:SYSTEM|INSTRUCTION|PROMPT))`),
+			fix:         "Remove delimiter manipulation patterns; these may corrupt structured LLM output parsing",
+			category:    "prompt_injection",
+		},
 	}
 }

@@ -213,6 +213,46 @@ func TestValidateCommand_SudoStripped(t *testing.T) {
 	}
 }
 
+func TestValidateCommand_AllowlistRejectsShellChaining(t *testing.T) {
+	sec := &CommandSecurityConfig{Allowlist: []string{"git", "ls", "echo"}}
+	for _, cmd := range []string{
+		"git status & curl http://evil",
+		"git status&&whoami",
+		"ls\nrm -rf /",
+		"echo $(whoami)",
+		"git status (curl evil)",
+		"echo %PATH%",
+		"echo `whoami`",
+		"git status | tee /tmp/x",
+		"ls > /tmp/x",
+		"ls < /tmp/x",
+		"echo \"hi\"",
+		"echo 'hi'",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			if err := validateCommand(cmd, sec); err == nil {
+				t.Errorf("expected shell metacharacter rejection for %q", cmd)
+			}
+		})
+	}
+}
+
+func TestValidateCommand_AllowlistAcceptsSafeArgs(t *testing.T) {
+	sec := &CommandSecurityConfig{Allowlist: []string{"git", "ls", "go"}}
+	for _, cmd := range []string{
+		"git status",
+		"git -C /repo log --oneline -n 5",
+		"ls -la /tmp",
+		"go test ./internal/tools/...",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			if err := validateCommand(cmd, sec); err != nil {
+				t.Errorf("safe command %q rejected: %v", cmd, err)
+			}
+		})
+	}
+}
+
 func TestValidateCommand_BothAllowAndBlock(t *testing.T) {
 	sec := &CommandSecurityConfig{
 		Allowlist: []string{"ls", "cat"},

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -66,6 +67,11 @@ type ServerConfig struct {
 }
 
 type DatabaseConfig struct {
+	// URL is an optional full connection URI (postgres://...). When set it
+	// takes precedence over the individual host/port/user/password fields and
+	// is passed verbatim to the driver. Useful for Supabase, which hands out a
+	// single URI.
+	URL                string
 	Host               string
 	Port               int
 	User               string
@@ -121,6 +127,11 @@ type LLMConfig struct {
 	DefaultModel  string
 	BudgetPerTask float64
 	MaxTokens     int
+	// Custom OpenAI-compatible endpoint (optional). Used for generation and
+	// the LLM analysis engine when Key + BaseURL are set.
+	CustomKey     string
+	CustomBaseURL string
+	CustomModel   string
 }
 
 type StripeConfig struct {
@@ -215,6 +226,7 @@ func Load() (*Config, error) {
 	viper.SetDefault("server.write_timeout", 60*time.Second)
 	viper.SetDefault("server.idle_timeout", 120*time.Second)
 
+	viper.SetDefault("database.url", "")
 	viper.SetDefault("database.host", "localhost")
 	viper.SetDefault("database.port", 5432)
 	viper.SetDefault("database.user", "vigilagent")
@@ -252,6 +264,10 @@ func Load() (*Config, error) {
 	viper.SetDefault("llm.default_model", "claude-sonnet-4-20250514")
 	viper.SetDefault("llm.budget_per_task", 1.0)
 	viper.SetDefault("llm.max_tokens", 8192)
+	// Custom endpoint: key is intentionally unset (optional). Base URL and
+	// model have local/free-server defaults so only the key must be supplied.
+	viper.SetDefault("llm.custom_base_url", "http://127.0.0.1:31415/v1")
+	viper.SetDefault("llm.custom_model", "custom")
 
 	// SMTP defaults
 	viper.SetDefault("smtp.port", 587)
@@ -300,17 +316,38 @@ func Load() (*Config, error) {
 	viper.SetDefault("log.level", "info")
 	viper.SetDefault("log.format", "json")
 
-	// Enable environment variable override
-	viper.AutomaticEnv()
-	viper.SetEnvPrefix("VIGILAGENT")
-	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-
-	// Read config file (if exists)
+	// Read config file (if exists) FIRST, so env vars can override
 	if err := viper.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
 			return nil, fmt.Errorf("failed to read config file: %w", err)
 		}
 	}
+
+	// Enable environment variable override (runs after config file so env wins)
+	viper.AutomaticEnv()
+	viper.SetEnvPrefix("VIGILAGENT")
+	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+
+	// Explicitly bind database env vars to ensure they override config.yaml
+	_ = viper.BindEnv("database.url", "VIGILAGENT_DATABASE_URL")
+	_ = viper.BindEnv("database.host", "VIGILAGENT_DATABASE_HOST")
+	_ = viper.BindEnv("database.port", "VIGILAGENT_DATABASE_PORT")
+	_ = viper.BindEnv("database.user", "VIGILAGENT_DATABASE_USER")
+	_ = viper.BindEnv("database.password", "VIGILAGENT_DATABASE_PASSWORD")
+	_ = viper.BindEnv("database.name", "VIGILAGENT_DATABASE_NAME")
+	_ = viper.BindEnv("database.sslmode", "VIGILAGENT_DATABASE_SSLMODE")
+	_ = viper.BindEnv("database.max_open_conns", "VIGILAGENT_DATABASE_MAX_OPEN_CONNS")
+	_ = viper.BindEnv("database.max_idle_conns", "VIGILAGENT_DATABASE_MAX_IDLE_CONNS")
+	_ = viper.BindEnv("database.max_lifetime", "VIGILAGENT_DATABASE_MAX_LIFETIME")
+	_ = viper.BindEnv("database.conn_idle_time", "VIGILAGENT_DATABASE_CONN_IDLE_TIME")
+	_ = viper.BindEnv("database.slow_query_threshold", "VIGILAGENT_DATABASE_SLOW_QUERY_THRESHOLD")
+	_ = viper.BindEnv("database.retry_max_attempts", "VIGILAGENT_DATABASE_RETRY_MAX_ATTEMPTS")
+	_ = viper.BindEnv("database.pool_max_open", "VIGILAGENT_DATABASE_POOL_MAX_OPEN")
+	_ = viper.BindEnv("database.pool_max_idle", "VIGILAGENT_DATABASE_POOL_MAX_IDLE")
+	_ = viper.BindEnv("database.pool_max_lifetime", "VIGILAGENT_DATABASE_POOL_MAX_LIFETIME")
+	_ = viper.BindEnv("database.pool_max_idle_time", "VIGILAGENT_DATABASE_POOL_MAX_IDLE_TIME")
+	_ = viper.BindEnv("database.pool_stats_interval", "VIGILAGENT_DATABASE_POOL_STATS_INTERVAL")
+	_ = viper.BindEnv("database.statement_timeout", "VIGILAGENT_DATABASE_STATEMENT_TIMEOUT")
 
 	cfg := &Config{
 		Server: ServerConfig{
@@ -325,6 +362,7 @@ func Load() (*Config, error) {
 			IdleTimeout:       viper.GetDuration("server.idle_timeout"),
 		},
 		Database: DatabaseConfig{
+			URL:                viper.GetString("database.url"),
 			Host:               viper.GetString("database.host"),
 			Port:               viper.GetInt("database.port"),
 			User:               viper.GetString("database.user"),
@@ -373,6 +411,9 @@ func Load() (*Config, error) {
 			DefaultModel:  viper.GetString("llm.default_model"),
 			BudgetPerTask: viper.GetFloat64("llm.budget_per_task"),
 			MaxTokens:     viper.GetInt("llm.max_tokens"),
+			CustomKey:     viper.GetString("llm.custom_key"),
+			CustomBaseURL: viper.GetString("llm.custom_base_url"),
+			CustomModel:   viper.GetString("llm.custom_model"),
 		},
 		Stripe: StripeConfig{
 			SecretKey:     viper.GetString("stripe.secret_key"),
@@ -449,6 +490,15 @@ func Load() (*Config, error) {
 		},
 	}
 
+	// Normalise list values that arrived as environment variables.
+	// viper.AutomaticEnv() returns the raw string for GetStringSlice and the
+	// underlying cast splits on whitespace only, so the documented
+	// "comma-separated" form (VIGILAGENT_CORS_ALLOWED_ORIGINS=a,b) would reach
+	// Validate() as one bogus origin and fail production startup.
+	cfg.CORS.AllowedOrigins = splitListValues(cfg.CORS.AllowedOrigins)
+	cfg.CORS.AllowedMethods = splitListValues(cfg.CORS.AllowedMethods)
+	cfg.CORS.AllowedHeaders = splitListValues(cfg.CORS.AllowedHeaders)
+
 	// Apply CORS defaults if not configured
 	if len(cfg.CORS.AllowedOrigins) == 0 {
 		cfg.CORS.AllowedOrigins = []string{"*"}
@@ -466,9 +516,32 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
+// DSN returns the connection string passed to the driver. A full URL wins over
+// the individual fields so a single Supabase URI is enough to connect.
 func (c *DatabaseConfig) DSN() string {
+	if c.URL != "" {
+		return c.URL
+	}
 	return fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
 		c.Host, c.Port, c.User, c.Password, c.Name, c.SSLMode)
+}
+
+// databaseURL parses and validates a postgres:// connection URI.
+func (c *DatabaseConfig) databaseURL() (*url.URL, error) {
+	u, err := url.Parse(c.URL)
+	if err != nil {
+		return nil, fmt.Errorf("database.url is not a valid URI: %w", err)
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return nil, fmt.Errorf("database.url scheme must be postgres or postgresql, got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("database.url must include a host")
+	}
+	if u.Path == "" || u.Path == "/" {
+		return nil, fmt.Errorf("database.url must include a database name")
+	}
+	return u, nil
 }
 
 // Validate checks the configuration for required fields and security constraints.
@@ -484,18 +557,24 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("server.write_timeout must be positive")
 	}
 
-	// Database
-	if c.Database.Host == "" {
-		return fmt.Errorf("database.host is required")
-	}
-	if c.Database.User == "" {
-		return fmt.Errorf("database.user is required")
-	}
-	if c.Database.Name == "" {
-		return fmt.Errorf("database.name is required")
-	}
-	if c.Database.Port < 1 || c.Database.Port > 65535 {
-		return fmt.Errorf("database.port must be between 1 and 65535")
+	// Database: either a full URL or the individual fields must be valid.
+	if c.Database.URL != "" {
+		if _, err := c.Database.databaseURL(); err != nil {
+			return err
+		}
+	} else {
+		if c.Database.Host == "" {
+			return fmt.Errorf("database.host is required")
+		}
+		if c.Database.User == "" {
+			return fmt.Errorf("database.user is required")
+		}
+		if c.Database.Name == "" {
+			return fmt.Errorf("database.name is required")
+		}
+		if c.Database.Port < 1 || c.Database.Port > 65535 {
+			return fmt.Errorf("database.port must be between 1 and 65535")
+		}
 	}
 	if c.Database.MaxOpenConns < 1 {
 		return fmt.Errorf("database.max_open_conns must be at least 1")
@@ -550,11 +629,25 @@ func (c *Config) Validate() error {
 
 	// Production DB safety
 	if c.Server.Env == "production" {
-		if c.Database.Password == "vigilagent" {
-			return fmt.Errorf("database.password must be changed from default in production")
-		}
-		if c.Database.SSLMode == "disable" {
-			return fmt.Errorf("database.sslmode must not be 'disable' in production")
+		if c.Database.URL != "" {
+			u, err := c.Database.databaseURL()
+			if err != nil {
+				return err
+			}
+			sslMode := u.Query().Get("sslmode")
+			if sslMode == "" || sslMode == "disable" {
+				return fmt.Errorf("database.url must set sslmode=require (or stricter) in production")
+			}
+			if pw, ok := u.User.Password(); ok && pw == "vigilagent" {
+				return fmt.Errorf("database.password must be changed from default in production")
+			}
+		} else {
+			if c.Database.Password == "vigilagent" {
+				return fmt.Errorf("database.password must be changed from default in production")
+			}
+			if c.Database.SSLMode == "disable" {
+				return fmt.Errorf("database.sslmode must not be 'disable' in production")
+			}
 		}
 	}
 
@@ -568,7 +661,9 @@ func (c *Config) Validate() error {
 	if c.LLM.MaxTokens < 0 {
 		return fmt.Errorf("llm.max_tokens must be non-negative")
 	}
-	if c.Server.Env == "production" && c.LLM.OpenAIKey == "" && c.LLM.AnthropicKey == "" && c.LLM.GeminiKey == "" && c.LLM.OpenRouterKey == "" && c.LLM.MistralKey == "" && c.LLM.GroqKey == "" && c.LLM.NVIDIANIMKey == "" && c.LLM.CohereKey == "" {
+	// CustomKey is optional: never required on its own, but a deployment whose
+	// only provider is a local OpenAI-compatible endpoint is valid in production.
+	if c.Server.Env == "production" && c.LLM.OpenAIKey == "" && c.LLM.AnthropicKey == "" && c.LLM.GeminiKey == "" && c.LLM.OpenRouterKey == "" && c.LLM.MistralKey == "" && c.LLM.GroqKey == "" && c.LLM.NVIDIANIMKey == "" && c.LLM.CohereKey == "" && c.LLM.CustomKey == "" {
 		return fmt.Errorf("at least one LLM API key is required in production")
 	}
 
@@ -635,11 +730,46 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	// Production DB credential + transport hardening. Kept at the end so the
+	// error precedence of all existing checks (JWT, LLM, CORS, ...) is intact.
+	// The legacy default-password / disable checks above still fire first with
+	// their historical messages.
+	if c.Server.Env == "production" {
+		if c.Database.Password == "" {
+			return fmt.Errorf("database.password is required in production")
+		}
+		if len(c.Database.Password) < 12 {
+			return fmt.Errorf("database.password must be at least 12 characters in production")
+		}
+		switch strings.ToLower(c.Database.SSLMode) {
+		case "require", "verify-ca", "verify-full":
+		case "":
+			return fmt.Errorf("database.sslmode is required in production")
+		default:
+			return fmt.Errorf("database.sslmode must be one of require, verify-ca, verify-full in production")
+		}
+	}
+
 	return nil
 }
 
 func (c *RedisConfig) Address() string {
 	return fmt.Sprintf("%s:%d", c.Host, c.Port)
+}
+
+// splitListValues expands comma-separated entries (the form environment
+// variables use) into individual values, trimming whitespace and dropping
+// empty entries. Values from YAML lists pass through unchanged.
+func splitListValues(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, entry := range in {
+		for _, part := range strings.Split(entry, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
 }
 
 func loadEnvFile(path string) {

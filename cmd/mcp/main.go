@@ -24,6 +24,12 @@ func main() {
 	// Optional: user's LLM key for BYOK automation (e.g. CI/CD pipelines)
 	llmKey := os.Getenv("VIGILAGENT_LLM_KEY")
 
+	// Optional: model/provider overrides for BYOK routing. When set, these
+	// are forwarded as X-LLM-Model / X-LLM-Provider headers so the backend
+	// routes to the correct LLM instead of falling back to its default.
+	llmModel := os.Getenv("VIGILAGENT_LLM_MODEL")
+	llmProvider := os.Getenv("VIGILAGENT_LLM_PROVIDER")
+
 	// Optional: Secure AI Gateway URL for the provenance/audit tools
 	// (verify_provenance, create_scan_attestation). When unset, those tools
 	// fall back to apiURL.
@@ -36,7 +42,7 @@ func main() {
 
 	slog.Info("starting VigilAgent MCP server", "api_url", apiURL)
 
-	server := vigilmcp.NewServer(apiURL, apiKey, llmKey)
+	server := vigilmcp.NewServerWithModel(apiURL, apiKey, llmKey, llmModel, llmProvider)
 	if gatewayURL != "" {
 		server.SetGatewayURL(gatewayURL)
 	}

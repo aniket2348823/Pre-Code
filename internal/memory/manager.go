@@ -114,11 +114,13 @@ func (m *Manager) Recall(ctx context.Context, userID, query string, limit int) (
 	}
 	queryVec := pgvector.NewVector(queryVecRaw)
 
-	// Guard: if the query vector is all zeros (NoOpEmbedder), skip vector search
+	// Guard: if the query vector is all zeros (or near-zero, NoOpEmbedder), skip vector search
 	// to avoid pgvector returning garbage results or crashing on NaN similarity.
+	// Use a small epsilon to catch near-zero vectors that could cause numerical issues.
+	const zeroVectorEpsilon = 1e-10
 	isZeroVector := true
 	for _, v := range queryVecRaw {
-		if v != 0 {
+		if v > zeroVectorEpsilon || v < -zeroVectorEpsilon {
 			isZeroVector = false
 			break
 		}

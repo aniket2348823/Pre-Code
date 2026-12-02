@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,7 +242,7 @@ func TestConfigValidate(t *testing.T) {
 			name: "production with real jwt secret",
 			cfg: Config{
 				Server:   ServerConfig{Env: "production", Port: 8080, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second},
-				Database: DatabaseConfig{Host: "localhost", Port: 5432, User: "vigil", Name: "vigil", MaxOpenConns: 10},
+				Database: DatabaseConfig{Host: "localhost", Port: 5432, User: "vigil", Password: "strong-password-123", Name: "vigil", MaxOpenConns: 10, SSLMode: "require"},
 				Redis:    RedisConfig{Host: "localhost", Port: 6379},
 				NATS:     NATSConfig{URL: "nats://localhost:4222", Stream: "vigilagent"},
 				Auth:     AuthConfig{JWTSecret: "super-secret-long-key-for-prod-1234", JWTExpiration: 24 * time.Hour},
@@ -902,7 +903,7 @@ func TestValidateProduction_Valid(t *testing.T) {
 	cfg := &Config{
 		Server:   ServerConfig{Env: "production"},
 		Auth:     AuthConfig{JWTSecret: "super-secret-long-key-for-prod-1234"},
-		Database: DatabaseConfig{Host: "db.prod.example.com"},
+		Database: DatabaseConfig{Host: "db.prod.example.com", Password: "strong-password-123", SSLMode: "verify-full"},
 		Redis:    RedisConfig{Host: "redis.prod.example.com"},
 		LLM:      LLMConfig{OpenAIKey: "sk-real"},
 	}
@@ -986,9 +987,13 @@ func TestValidateProductionEnv_ShortJWT(t *testing.T) {
 func TestValidateProductionEnv_Valid(t *testing.T) {
 	os.Setenv("VIGILAGENT_ENV", "production")
 	os.Setenv("VIGILAGENT_JWT_SECRET", "super-secret-long-key-for-prod-1234")
+	os.Setenv("VIGILAGENT_DATABASE_PASSWORD", "strong-password-123")
+	os.Setenv("VIGILAGENT_DATABASE_SSLMODE", "verify-full")
 	defer func() {
 		os.Unsetenv("VIGILAGENT_ENV")
 		os.Unsetenv("VIGILAGENT_JWT_SECRET")
+		os.Unsetenv("VIGILAGENT_DATABASE_PASSWORD")
+		os.Unsetenv("VIGILAGENT_DATABASE_SSLMODE")
 	}()
 	if err := ValidateProductionEnv(); err != nil {
 		t.Errorf("valid production env: %v", err)
@@ -1137,5 +1142,178 @@ func TestValidate_RetryMaxAttemptsZeroValid(t *testing.T) {
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("zero retry_max_attempts should be valid: %v", err)
+	}
+}
+
+func TestLoad_CustomLLMEnvVars(t *testing.T) {
+	viper.Reset()
+	envs := map[string]string{
+		"VIGILAGENT_LLM_CUSTOM_KEY":      "custom-test-key",
+		"VIGILAGENT_LLM_CUSTOM_BASE_URL": "http://127.0.0.1:31415/v1",
+		"VIGILAGENT_LLM_CUSTOM_MODEL":    "freellm-model",
+	}
+	for k, v := range envs {
+		os.Setenv(k, v)
+	}
+	defer func() {
+		viper.Reset()
+		for k := range envs {
+			os.Unsetenv(k)
+		}
+	}()
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if cfg.LLM.CustomKey != envs["VIGILAGENT_LLM_CUSTOM_KEY"] {
+		t.Errorf("CustomKey = %q, want %q", cfg.LLM.CustomKey, envs["VIGILAGENT_LLM_CUSTOM_KEY"])
+	}
+	if cfg.LLM.CustomBaseURL != envs["VIGILAGENT_LLM_CUSTOM_BASE_URL"] {
+		t.Errorf("CustomBaseURL = %q, want %q", cfg.LLM.CustomBaseURL, envs["VIGILAGENT_LLM_CUSTOM_BASE_URL"])
+	}
+	if cfg.LLM.CustomModel != envs["VIGILAGENT_LLM_CUSTOM_MODEL"] {
+		t.Errorf("CustomModel = %q, want %q", cfg.LLM.CustomModel, envs["VIGILAGENT_LLM_CUSTOM_MODEL"])
+	}
+}
+
+func TestValidate_CustomKeyOptionalInProduction(t *testing.T) {
+	cfg := Config{
+		Server:   ServerConfig{Env: "production", Port: 8080, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second},
+		Database: DatabaseConfig{Host: "db.prod.com", Port: 5432, User: "u", Password: "strong-password-123", Name: "n", MaxOpenConns: 10, SSLMode: "require"},
+		Redis:    RedisConfig{Host: "redis.prod.com", Port: 6379},
+		NATS:     NATSConfig{URL: "nats://x", Stream: "s"},
+		Auth:     AuthConfig{JWTSecret: "super-secret-long-key-for-prod-1234", JWTExpiration: 24 * time.Hour},
+		LLM:      LLMConfig{DefaultModel: "freellm-model", CustomKey: "custom-key", CustomBaseURL: "http://127.0.0.1:31415/v1", CustomModel: "freellm-model"},
+		CORS:     CORSConfig{AllowedOrigins: []string{"https://app.example.com"}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("custom-only production config should be valid: %v", err)
+	}
+}
+
+// prodDBValidationConfig returns a fully valid production config whose only
+// variable fields are the database password and SSL mode under test.
+func prodDBValidationConfig(password, sslMode string) Config {
+	return Config{
+		Server:   ServerConfig{Env: "production", Port: 8080, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second},
+		Database: DatabaseConfig{Host: "db.prod.example.com", Port: 5432, User: "u", Password: password, Name: "n", MaxOpenConns: 10, SSLMode: sslMode},
+		Redis:    RedisConfig{Host: "redis.prod.example.com", Port: 6379},
+		NATS:     NATSConfig{URL: "nats://x", Stream: "s"},
+		Auth:     AuthConfig{JWTSecret: "super-secret-long-key-for-prod-1234", JWTExpiration: 24 * time.Hour},
+		LLM:      LLMConfig{DefaultModel: "m", OpenAIKey: "sk-test"},
+		CORS:     CORSConfig{AllowedOrigins: []string{"https://app.example.com"}},
+	}
+}
+
+// M1: production must require an encrypted SSL mode and a real DB password.
+func TestValidate_ProductionDatabaseSafety(t *testing.T) {
+	tests := []struct {
+		name     string
+		password string
+		sslMode  string
+		wantErr  string
+	}{
+		{name: "require accepted", password: "strong-password-123", sslMode: "require"},
+		{name: "verify-ca accepted", password: "strong-password-123", sslMode: "verify-ca"},
+		{name: "verify-full accepted", password: "strong-password-123", sslMode: "verify-full"},
+		{name: "case-insensitive mode accepted", password: "strong-password-123", sslMode: "VERIFY-FULL"},
+		{name: "prefer rejected", password: "strong-password-123", sslMode: "prefer", wantErr: "database.sslmode must be one of require, verify-ca, verify-full in production"},
+		{name: "allow rejected", password: "strong-password-123", sslMode: "allow", wantErr: "database.sslmode must be one of require, verify-ca, verify-full in production"},
+		{name: "unknown mode rejected", password: "strong-password-123", sslMode: "bogus", wantErr: "database.sslmode must be one of require, verify-ca, verify-full in production"},
+		{name: "empty sslmode rejected", password: "strong-password-123", sslMode: "", wantErr: "database.sslmode is required in production"},
+		{name: "disable keeps specific message", password: "strong-password-123", sslMode: "disable", wantErr: "database.sslmode must not be 'disable' in production"},
+		{name: "empty password rejected", password: "", sslMode: "require", wantErr: "database.password is required in production"},
+		{name: "short password rejected", password: "short", sslMode: "require", wantErr: "database.password must be at least 12 characters in production"},
+		{name: "eleven chars rejected", password: "12345678901", sslMode: "require", wantErr: "database.password must be at least 12 characters in production"},
+		{name: "twelve chars accepted", password: "123456789012", sslMode: "require"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := prodDBValidationConfig(tt.password, tt.sslMode)
+			err := cfg.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tt.wantErr {
+				t.Fatalf("error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// M1 mirror: ValidateProduction must report the same DB safety violations.
+func TestValidateProduction_DatabaseSafety(t *testing.T) {
+	tests := []struct {
+		name     string
+		password string
+		sslMode  string
+		wantMsg  string
+	}{
+		{name: "valid", password: "strong-password-123", sslMode: "verify-full"},
+		{name: "prefer rejected", password: "strong-password-123", sslMode: "prefer", wantMsg: "VIGILAGENT_DATABASE_SSLMODE must be one of require, verify-ca, verify-full in production"},
+		{name: "disable rejected", password: "strong-password-123", sslMode: "disable", wantMsg: "VIGILAGENT_DATABASE_SSLMODE must not be 'disable' in production"},
+		{name: "short password rejected", password: "short", sslMode: "require", wantMsg: "VIGILAGENT_DATABASE_PASSWORD must be at least 12 characters in production"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{
+				Server:   ServerConfig{Env: "production"},
+				Auth:     AuthConfig{JWTSecret: "super-secret-long-key-for-prod-1234"},
+				Database: DatabaseConfig{Host: "db.prod.example.com", Password: tt.password, SSLMode: tt.sslMode},
+				Redis:    RedisConfig{Host: "redis.prod.example.com"},
+			}
+			err := ValidateProduction(cfg)
+			if tt.wantMsg == "" {
+				if err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantMsg) {
+				t.Fatalf("error = %v, want it to contain %q", err, tt.wantMsg)
+			}
+		})
+	}
+}
+
+// M2: the fast-fail env check must reject weak DB credentials before load.
+func TestValidateProductionEnv_DatabaseSafety(t *testing.T) {
+	tests := []struct {
+		name     string
+		password string
+		sslMode  string
+		wantMsg  string
+	}{
+		{name: "valid", password: "strong-password-123", sslMode: "verify-full"},
+		{name: "prefer rejected", password: "strong-password-123", sslMode: "prefer", wantMsg: "VIGILAGENT_DATABASE_SSLMODE must be one of require, verify-ca, verify-full in production"},
+		{name: "disable rejected", password: "strong-password-123", sslMode: "disable", wantMsg: "VIGILAGENT_DATABASE_SSLMODE must not be 'disable' in production"},
+		{name: "short password rejected", password: "short", sslMode: "require", wantMsg: "VIGILAGENT_DATABASE_PASSWORD must be at least 12 characters in production"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("VIGILAGENT_SERVER_ENV", "production")
+			t.Setenv("VIGILAGENT_AUTH_JWT_SECRET", "super-secret-long-key-for-prod-1234")
+			t.Setenv("VIGILAGENT_DATABASE_PASSWORD", tt.password)
+			if tt.sslMode != "" {
+				t.Setenv("VIGILAGENT_DATABASE_SSLMODE", tt.sslMode)
+			} else {
+				os.Unsetenv("VIGILAGENT_DATABASE_SSLMODE")
+			}
+			err := ValidateProductionEnv()
+			if tt.wantMsg == "" {
+				if err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantMsg) {
+				t.Fatalf("error = %v, want it to contain %q", err, tt.wantMsg)
+			}
+		})
 	}
 }

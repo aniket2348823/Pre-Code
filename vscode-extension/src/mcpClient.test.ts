@@ -127,6 +127,32 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
+describe('VigilAgentMcpClient secret-transport guard', () => {
+    it('refuses to spawn for a remote plain-HTTP backend (would leak keys via env)', async () => {
+        const { VigilAgentMcpClient } = await import('./mcpClient.js');
+        const client = new VigilAgentMcpClient(
+            'http://api.example.com', 'https://gw.example.com', 'C:/fake/vigilagent-mcp.exe'
+        );
+        client.setContext(fakeContext() as any);
+
+        await expect(client.scan('code', 'python', 'f.py')).rejects.toThrow(/plain HTTP/);
+        expect(spawn).not.toHaveBeenCalled();
+        await client.dispose();
+    });
+
+    it('refuses a remote plain-HTTP gateway too', async () => {
+        const { VigilAgentMcpClient } = await import('./mcpClient.js');
+        const client = new VigilAgentMcpClient(
+            'https://api.example.com', 'http://gw.example.com', 'C:/fake/vigilagent-mcp.exe'
+        );
+        client.setContext(fakeContext() as any);
+
+        await expect(client.scan('code', 'python', 'f.py')).rejects.toThrow(/plain HTTP/);
+        expect(spawn).not.toHaveBeenCalled();
+        await client.dispose();
+    });
+});
+
 describe('VigilAgentMcpClient', () => {
     it('spawns the MCP binary with backend env vars', async () => {
         const { VigilAgentMcpClient } = await import('./mcpClient.js');

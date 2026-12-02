@@ -6,6 +6,7 @@ package contextbuilder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -82,6 +83,9 @@ type Builder struct {
 	config *Config
 }
 
+// ErrNilBuildRequest is returned when BuildContext receives a nil request.
+var ErrNilBuildRequest = errors.New("nil build request")
+
 // NewBuilder creates a context builder with the given config.
 func NewBuilder(cfg *Config) *Builder {
 	if cfg == nil {
@@ -91,7 +95,17 @@ func NewBuilder(cfg *Config) *Builder {
 }
 
 // BuildContext creates a ProjectContext from the provided inputs.
+//
+// ctx is checked before any work and again between files so a cancelled caller
+// stops paying for context assembly. A nil ctx is tolerated (tests and
+// non-request callers) and behaves as "no cancellation".
 func (b *Builder) BuildContext(ctx context.Context, req *BuildRequest) (*ProjectContext, error) {
+	if req == nil {
+		return nil, fmt.Errorf("contextbuilder: %w", ErrNilBuildRequest)
+	}
+	if err := ctxErr(ctx); err != nil {
+		return nil, fmt.Errorf("contextbuilder: build cancelled: %w", err)
+	}
 	pc := &ProjectContext{
 		OpenTabs:       req.OpenTabs,
 		GitBranch:      req.GitBranch,
@@ -102,7 +116,12 @@ func (b *Builder) BuildContext(ctx context.Context, req *BuildRequest) (*Project
 	}
 
 	// Process files (truncate long ones)
-	for _, f := range req.Files {
+	for i, f := range req.Files {
+		if i%64 == 0 {
+			if err := ctxErr(ctx); err != nil {
+				return nil, fmt.Errorf("contextbuilder: build cancelled: %w", err)
+			}
+		}
 		lines := strings.Split(f.Content, "\n")
 		if len(lines) > b.config.MaxFileLines {
 			f.Content = strings.Join(lines[:b.config.MaxFileLines], "\n") + "\n// ... truncated"
@@ -365,6 +384,15 @@ type BuildRequest struct {
 	ProjectType   string          `json:"project_type"`
 	MemoryContext []MemorySnippet `json:"memory_context"`
 	Cursor        *CursorPosition `json:"cursor,omitempty"`
+}
+
+// ctxErr returns ctx.Err() when ctx is non-nil and done. A nil context is treated
+// as "no cancellation" so existing callers that pass nil keep working.
+func ctxErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
 }
 
 const defaultSystemPrompt = `You are VigilAgent, an expert AI coding assistant.

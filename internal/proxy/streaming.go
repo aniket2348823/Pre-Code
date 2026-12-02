@@ -53,7 +53,33 @@ func (s *ProxyServer) handleStreaming(
 	// Stream through ModelRouter with smart failover
 	streamResult, err := modelRouter.StreamWithFailover(r.Context(), task)
 	if err != nil {
-		slog.Warn("model router streaming failed, falling back", "error", err)
+		slog.Warn("model router streaming failed", "error", err)
+		if mode == ModeStrict || mode == ModeBalanced {
+			// Enforcement modes promise that every released token was scanned.
+			// The direct fallback cannot keep that promise (it streams first and
+			// only appends a verdict afterwards), so fail closed instead.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-VigilAgent-Policy", string(PolicyScannerUnavailable))
+			w.Header().Set("X-VigilAgent-Scanned", "false")
+			w.Header().Set("X-VigilAgent-Scanners-Unavailable", "true")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":                "scanner unavailable: streaming analysis cannot run, failing closed per policy (" + string(mode) + ")",
+				"decision":             PolicyScannerUnavailable,
+				"verdict":              "unscanned",
+				"scanned":              false,
+				"scanners_unavailable": true,
+				"mode":                 mode,
+			})
+			return
+		}
+		// observe (advisory) and passthrough may still stream, but an observe
+		// client must be told the answer was never analyzed.
+		if mode == ModeObserve {
+			w.Header().Set("X-VigilAgent-Policy", "unscanned")
+			w.Header().Set("X-VigilAgent-Scanned", "false")
+			w.Header().Set("X-VigilAgent-Scanners-Unavailable", "true")
+		}
 		s.handleStreamingDirect(w, r, requestBody, defaultFormat)
 		return
 	}
@@ -71,7 +97,8 @@ func (s *ProxyServer) handleStreaming(
 	}
 	streamScanID := newScanID(s)
 	w.Header().Set("X-VigilAgent-Scan-ID", streamScanID)
-	w.Header().Set("X-VigilAgent-Provenance", signing.ProvenanceVerified)
+	// The provenance header is only set once a record is signed (see below):
+	// an unsigned scan must never be advertised as verified.
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -127,70 +154,125 @@ func (s *ProxyServer) handleStreaming(
 	// Run dual-engine analysis on accumulated content
 	llmKey := r.Header.Get("X-LLM-Key")
 	strictEmitted := false
+	var finalOutcome *AnalysisOutcome
 	if mode != ModePassthrough {
 		content := fullContent.String()
-		outcome, _, summary, _ := s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, content)
-		if outcome != nil {
-			outcome.Policy = ComputePolicy(*outcome, mode)
-			s.recordDecision(outcome.Verdict, outcome.Policy)
-			rec, _ := s.recordProvenance(r, streamResult.Provider, streamResult.Model, outcome.Policy, mode, content, streamScanID)
+		outcome, findings, summary, degraded := s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, content)
+		if outcome == nil {
+			// Nothing parseable to scan: certify only a trivial body; anything
+			// else is reported unscanned and handled by the mode below.
+			outcome = unscannedOutcome(content)
+		}
+		finalOutcome = outcome
+		outcome.Policy = ComputePolicy(*outcome, mode)
+		s.recordDecision(outcome.Verdict, outcome.Policy)
+		if outcome.Scanned {
+			rec, sig := s.recordProvenance(r, streamResult.Provider, streamResult.Model, outcome.Policy, mode, content, streamScanID)
 			outcome.ScanID = rec.ScanID
-
-			if strictMode {
-				// Fail-closed: nothing was emitted yet. Release the buffered
-				// content only when the policy allows it.
-				release, _, reason := enforcePolicy(outcome.Policy, mode)
-				if !release {
-					errChunk := map[string]interface{}{
-						"error": map[string]interface{}{
-							"message": reason, "decision": outcome.Policy, "verdict": outcome.Verdict, "scan_id": rec.ScanID,
-						},
-					}
-					chunkBytes, _ := json.Marshal(errChunk)
-					fmt.Fprintf(w, "data: %s\n\n", chunkBytes)
-				} else if strictBuf.Len() > 0 {
-					sseChunk := map[string]interface{}{
-						"id":      fmt.Sprintf("chatcmpl-vigil-%d", time.Now().UnixNano()),
-						"object":  "chat.completion.chunk",
-						"created": time.Now().Unix(),
-						"model":   streamResult.Model,
-						"choices": []map[string]interface{}{
-							{"index": 0, "delta": map[string]interface{}{"content": strictBuf.String()}, "finish_reason": nil},
-						},
-					}
-					chunkBytes, _ := json.Marshal(sseChunk)
-					fmt.Fprintf(w, "data: %s\n\n", chunkBytes)
-				}
-				strictEmitted = true
+			if sig != "" {
+				w.Header().Set("X-VigilAgent-Provenance", rec.ProvenanceStatus)
 			}
+		}
+		if degraded && outcome.Corroborated == 0 {
+			outcome.ScannersUnavailable = true
+			w.Header().Set("X-VigilAgent-Scanners-Unavailable", "true")
+		}
+		w.Header().Set("X-VigilAgent-Verdict", outcome.Verdict)
+		w.Header().Set("X-VigilAgent-Scanned", strconv.FormatBool(outcome.Scanned))
+		if outcome.Verdict == "unscanned" {
+			w.Header().Set("X-VigilAgent-Policy", "unscanned")
+		} else {
+			w.Header().Set("X-VigilAgent-Policy", string(outcome.Policy))
+		}
 
-			if summary != "" {
-				summary = "🛡️ VigilAgent verdict: " + strings.ToUpper(outcome.Verdict) + " (grade " + outcome.Grade + ", " + strconv.Itoa(outcome.Score) + "/100) — policy: " + string(outcome.Policy) + "\n\n" + summary
-
-				// Inject summary as a final SSE chunk
-				summaryChunk := map[string]interface{}{
-					"id":      fmt.Sprintf("chatcmpl-vigil-analysis-%d", time.Now().UnixNano()),
+		if strictMode {
+			// Fail-closed: nothing was emitted yet. Release the buffered
+			// content only when the policy allows it.
+			release, _, reason := enforcePolicy(outcome.Policy, mode)
+			if !release {
+				errChunk := map[string]interface{}{
+					"error": map[string]interface{}{
+						"message": reason, "decision": outcome.Policy, "verdict": outcome.Verdict,
+						"scan_id": outcome.ScanID, "scanned": outcome.Scanned,
+						"findings": findingsForReport(findings),
+					},
+				}
+				chunkBytes, _ := json.Marshal(errChunk)
+				fmt.Fprintf(w, "data: %s\n\n", chunkBytes)
+			} else if strictBuf.Len() > 0 {
+				sseChunk := map[string]interface{}{
+					"id":      fmt.Sprintf("chatcmpl-vigil-%d", time.Now().UnixNano()),
 					"object":  "chat.completion.chunk",
 					"created": time.Now().Unix(),
 					"model":   streamResult.Model,
 					"choices": []map[string]interface{}{
-						{
-							"index": 0,
-							"delta": map[string]interface{}{
-								"content": "\n\n" + summary,
-							},
-							"finish_reason": nil,
-						},
+						{"index": 0, "delta": map[string]interface{}{"content": strictBuf.String()}, "finish_reason": nil},
 					},
 				}
-				chunkBytes, _ := json.Marshal(summaryChunk)
+				chunkBytes, _ := json.Marshal(sseChunk)
 				fmt.Fprintf(w, "data: %s\n\n", chunkBytes)
-				flusher.Flush()
-			} else if strictMode {
-				flusher.Flush()
 			}
+			strictEmitted = true
+		}
+
+		if summary != "" {
+			summary = "🛡️ VigilAgent verdict: " + strings.ToUpper(outcome.Verdict) + " (grade " + outcome.Grade + ", " + strconv.Itoa(outcome.Score) + "/100) — policy: " + string(outcome.Policy) + "\n\n" + summary
+
+			// Inject summary as a final SSE chunk
+			summaryChunk := map[string]interface{}{
+				"id":      fmt.Sprintf("chatcmpl-vigil-analysis-%d", time.Now().UnixNano()),
+				"object":  "chat.completion.chunk",
+				"created": time.Now().Unix(),
+				"model":   streamResult.Model,
+				"choices": []map[string]interface{}{
+					{
+						"index": 0,
+						"delta": map[string]interface{}{
+							"content": "\n\n" + summary,
+						},
+						"finish_reason": nil,
+					},
+				},
+			}
+			chunkBytes, _ := json.Marshal(summaryChunk)
+			fmt.Fprintf(w, "data: %s\n\n", chunkBytes)
+			flusher.Flush()
+		} else if strictMode {
+			flusher.Flush()
 		}
 	}
+
+	// Incremental per-block analysis is advisory only (results are logged, not
+	// released). Untrusted input could previously spawn one goroutine — each
+	// running a billable dual-engine analysis — per code block. Bound it to
+	// maxIncrementalBlockAnalyses and reuse the whole-body analysis when a
+	// single block already covers the scanned content.
+	if mode != ModePassthrough && fullContent.Len() > 0 {
+		allBlocks := ExtractCodeBlocks(fullContent.String())
+		blocks := limitIncrementalBlocks(allBlocks, maxIncrementalBlockAnalyses)
+		for _, block := range blocks {
+			if block.Language == "" || len(block.Code) <= 50 {
+				continue
+			}
+			if reuseFinalAnalysis(len(allBlocks), finalOutcome != nil) {
+				if finalOutcome.Score < 70 {
+					slog.Info("streaming: code block scored below threshold (reused final analysis)",
+						"grade", finalOutcome.Grade, "score", finalOutcome.Score,
+						"language", block.Language, "offset", block.StartIndex)
+				}
+				continue
+			}
+			go func(b CodeBlock) {
+				blkResult, _, _, _ := s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, b.Code)
+				if blkResult != nil && blkResult.Score < 70 {
+					slog.Info("streaming: code block scored below threshold",
+						"grade", blkResult.Grade, "score", blkResult.Score,
+						"language", b.Language, "offset", b.StartIndex)
+				}
+			}(block)
+		}
+	}
+
 	if strictMode && !strictEmitted {
 		// No analyzable content: release what was buffered.
 		if strictBuf.Len() > 0 {
@@ -215,6 +297,30 @@ func (s *ProxyServer) handleStreaming(
 
 	latency := time.Since(start)
 	slog.Info("streaming complete", "model", streamResult.Model, "provider", streamResult.Provider, "latency", latency.Round(time.Millisecond), "content_len", fullContent.Len(), "blocks", len(ExtractCodeBlocks(fullContent.String())))
+}
+
+// maxIncrementalBlockAnalyses caps advisory background analyses per stream.
+// Without this bound, a response with N code blocks spawns N goroutines, each
+// running a full (billable) dual-engine scan on a request-scoped context.
+const maxIncrementalBlockAnalyses = 5
+
+// limitIncrementalBlocks returns at most max blocks, preserving stream order.
+func limitIncrementalBlocks(blocks []CodeBlock, max int) []CodeBlock {
+	if max <= 0 {
+		return nil
+	}
+	if len(blocks) <= max {
+		return blocks
+	}
+	return blocks[:max]
+}
+
+// reuseFinalAnalysis reports whether the whole-body dual-engine analysis
+// already covered the streamed code. With exactly one code block it did: the
+// final analysis extracts and scans that block, so a per-block re-run is a
+// duplicate billable call.
+func reuseFinalAnalysis(blockCount int, hasFinalOutcome bool) bool {
+	return hasFinalOutcome && blockCount == 1
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -288,7 +394,9 @@ func (s *ProxyServer) handleResponsesStream(w http.ResponseWriter, r *http.Reque
 	}
 	streamScanID := newScanID(s)
 	w.Header().Set("X-VigilAgent-Scan-ID", streamScanID)
-	w.Header().Set("X-VigilAgent-Provenance", signing.ProvenanceVerified)
+	// The provenance header is only advertised once a record is signed (it
+	// cannot be: SSE headers are flushed at response.created, so absence means
+	// unsigned — the completed payload carries the record instead).
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -346,17 +454,30 @@ func (s *ProxyServer) handleResponsesStream(w http.ResponseWriter, r *http.Reque
 
 	// ── Post-stream dual-engine analysis + policy ──
 	var outcome *AnalysisOutcome
+	var findings []Finding
 	var summary string
+	var provenanceRec signing.ProvenanceRecord
+	var provenanceSig string
 	if mode != ModePassthrough {
-		var findings []Finding
-		outcome, findings, summary, _ = s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, fullContent.String())
-		if outcome != nil {
-			outcome.Policy = ComputePolicy(*outcome, mode)
-			s.recordDecision(outcome.Verdict, outcome.Policy)
-			rec, _ := s.recordProvenance(r, streamResult.Provider, streamResult.Model, outcome.Policy, mode, fullContent.String(), streamScanID)
-			outcome.ScanID = rec.ScanID
+		var degraded bool
+		outcome, findings, summary, degraded = s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, fullContent.String())
+		if outcome == nil {
+			// No parseable code block: only a trivial body may be certified
+			// clean, everything else is reported unscanned (verdict
+			// "unscanned", scanned false, scan_id "").
+			outcome = unscannedOutcome(fullContent.String())
 		}
-		_ = findings
+		outcome.Policy = ComputePolicy(*outcome, mode)
+		s.recordDecision(outcome.Verdict, outcome.Policy)
+		if outcome.Scanned {
+			provenanceRec, provenanceSig = s.recordProvenance(r, streamResult.Provider, streamResult.Model, outcome.Policy, mode, fullContent.String(), streamScanID)
+			outcome.ScanID = provenanceRec.ScanID
+		}
+		if degraded && outcome.Corroborated == 0 {
+			// A block's LLM engine failed with nothing corroborating it: the
+			// answer was not fully analyzed.
+			outcome.ScannersUnavailable = true
+		}
 	}
 
 	policy := PolicyAllow
@@ -367,17 +488,7 @@ func (s *ProxyServer) handleResponsesStream(w http.ResponseWriter, r *http.Reque
 	// Strict: fail closed when blocked — emit response.failed, nothing else.
 	if mode == ModeStrict && (policy == PolicyBlock || policy == PolicyScannerUnavailable) {
 		_, _, reason := enforcePolicy(policy, mode)
-		writeSSE("response.failed", map[string]interface{}{
-			"type": "response.failed",
-			"response": map[string]interface{}{
-				"id": respID, "object": "response", "created_at": createdAt,
-				"model": streamResult.Model, "status": "failed",
-				"error": map[string]interface{}{
-					"code": "policy_block", "message": reason,
-					"decision": policy, "scan_id": streamScanID,
-				},
-			},
-		})
+		writeSSE("response.failed", responsesFailedEvent(respID, createdAt, streamResult.Model, policy, reason, outcome, findings))
 		fmt.Fprintf(w, "data: [DONE]\n\n")
 		flusher.Flush()
 		return
@@ -425,8 +536,13 @@ func (s *ProxyServer) handleResponsesStream(w http.ResponseWriter, r *http.Reque
 			},
 		},
 	}
-	if outcome != nil {
-		complete["vigilagent"] = *outcome
+	if mode != ModePassthrough {
+		// Always carry the merged findings and the scan truthfulness flags,
+		// including for bodies that were never analyzed.
+		complete["vigilagent"] = vigilagentBlock(outcome, findings)
+		if outcome != nil && outcome.Scanned {
+			complete["provenance"] = map[string]interface{}{"record": provenanceRec, "signature": provenanceSig}
+		}
 	}
 	if constrained {
 		complete["design_gate"] = map[string]interface{}{"status": "constrained", "constraints_applied": true}
@@ -435,6 +551,30 @@ func (s *ProxyServer) handleResponsesStream(w http.ResponseWriter, r *http.Reque
 
 	fmt.Fprintf(w, "data: [DONE]\n\n")
 	flusher.Flush()
+}
+
+// responsesFailedEvent builds the response.failed SSE payload for a blocked
+// strict-mode stream. It always carries the merged findings (rule_id, engine,
+// severity, line, message) so the blocked client can see why.
+func responsesFailedEvent(respID string, createdAt int64, model string, policy PolicyDecision, reason string, outcome *AnalysisOutcome, findings []Finding) map[string]interface{} {
+	errBody := map[string]interface{}{
+		"code": "policy_block", "message": reason,
+		"decision": policy,
+		"findings": findingsForReport(findings),
+	}
+	if outcome != nil {
+		errBody["verdict"] = outcome.Verdict
+		errBody["scan_id"] = outcome.ScanID
+		errBody["scanned"] = outcome.Scanned
+	}
+	return map[string]interface{}{
+		"type": "response.failed",
+		"response": map[string]interface{}{
+			"id": respID, "object": "response", "created_at": createdAt,
+			"model": model, "status": "failed",
+			"error": errBody,
+		},
+	}
 }
 
 // streamingGate decides what may be released live during a stream.
@@ -707,7 +847,13 @@ func (s *ProxyServer) handleStreamingDirect(
 	if mode != ModePassthrough {
 		content := fullContent.String()
 		modelRouter := s.buildRouter(llmKey, "")
-		outcome, _, summary, _ := s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, content)
+		outcome, _, summary, degraded := s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, content)
+		if degraded {
+			// Direct forwarding already released the tokens, so the verdict is
+			// advisory at best: say so instead of implying a full scan.
+			slog.Warn("streaming direct: LLM scanner degraded, verdict may be incomplete",
+				"provider", provider.Name, "model", req.Model)
+		}
 		if outcome != nil && summary != "" {
 			outcome.Policy = ComputePolicy(*outcome, mode)
 			s.recordDecision(outcome.Verdict, outcome.Policy)

@@ -48,6 +48,10 @@ type Report struct {
 	ScanResult   *scanner.Report      `json:"scan_result,omitempty"`
 	Layers       []LayerResult        `json:"layers"`
 	Reasons      []string             `json:"reasons,omitempty"`
+	// Aborted is true when validation stopped early because the caller's context
+	// was cancelled. An aborted report always has Passed=false: zero layers ran,
+	// so "nothing failed" must never be reported as a pass.
+	Aborted bool `json:"aborted,omitempty"`
 }
 
 // Pipeline chains all deterministic validation layers.
@@ -78,8 +82,8 @@ func (p *Pipeline) Run(ctx context.Context, req *Request) *Report {
 		Passed: true,
 	}
 
-	if ctx.Err() != nil {
-		return rep
+	if err := ctx.Err(); err != nil {
+		return abortReport(rep, err)
 	}
 
 	// Layer 1: Schema Validation (if LLM output provided)
@@ -100,8 +104,8 @@ func (p *Pipeline) Run(ctx context.Context, req *Request) *Report {
 	}
 
 	// Layer 2: Requirements Resolution
-	if ctx.Err() != nil {
-		return rep
+	if err := ctx.Err(); err != nil {
+		return abortReport(rep, err)
 	}
 	reqRep := p.requirements.Resolve(req.Description, req.Declared)
 	rep.Requirements = reqRep
@@ -118,8 +122,8 @@ func (p *Pipeline) Run(ctx context.Context, req *Request) *Report {
 	}
 
 	// Layer 3: Compliance Check
-	if ctx.Err() != nil {
-		return rep
+	if err := ctx.Err(); err != nil {
+		return abortReport(rep, err)
 	}
 	compRep := p.compliance.Check(req.Description, req.Declared)
 	rep.Compliance = compRep
@@ -138,8 +142,8 @@ func (p *Pipeline) Run(ctx context.Context, req *Request) *Report {
 	}
 
 	// Layer 4: Static Analysis (if code provided and engine available)
-	if ctx.Err() != nil {
-		return rep
+	if err := ctx.Err(); err != nil {
+		return abortReport(rep, err)
 	}
 	if req.Code != "" && p.engine != nil {
 		scanRep := p.engine.Run(ctx, scanner.Input{
@@ -184,6 +188,15 @@ func (p *Pipeline) Run(ctx context.Context, req *Request) *Report {
 		rep.Confidence = float64(passed) / float64(tran)
 	}
 
+	return rep
+}
+
+// abortReport marks a report as aborted and records why. An aborted run never
+// claims a pass: zero layers executed, so there is nothing to pass.
+func abortReport(rep *Report, err error) *Report {
+	rep.Passed = false
+	rep.Aborted = true
+	rep.Reasons = append(rep.Reasons, "validation aborted: "+err.Error())
 	return rep
 }
 

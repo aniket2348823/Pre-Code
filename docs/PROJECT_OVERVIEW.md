@@ -122,7 +122,10 @@ go run ./cmd/api
 ```
 
 **2. Start the MCP Server (for Claude Desktop / Cursor)**
+
+`VIGILAGENT_API_KEY` is required — the process exits with code 1 if it is unset.
 ```bash
+export VIGILAGENT_API_KEY="your-api-key"
 go run ./cmd/mcp
 ```
 

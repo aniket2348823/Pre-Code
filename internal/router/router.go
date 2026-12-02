@@ -18,7 +18,6 @@ import (
 	apperrors "github.com/vigilagent/vigilagent/internal/errors"
 	mw "github.com/vigilagent/vigilagent/internal/middleware"
 	"github.com/vigilagent/vigilagent/internal/repository"
-	"github.com/vigilagent/vigilagent/internal/requestid"
 	"github.com/vigilagent/vigilagent/internal/slogger"
 	"github.com/vigilagent/vigilagent/internal/telemetry"
 	"github.com/vigilagent/vigilagent/internal/webhook"
@@ -30,8 +29,7 @@ import (
 )
 
 func (r *Router) setupMiddleware() {
-	r.Use(requestid.Middleware)
-	r.Use(mw.TracingMiddleware)
+	r.setupRequestID()
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ip := r.RemoteAddr
@@ -46,9 +44,10 @@ func (r *Router) setupMiddleware() {
 	r.Use(slogger.Middleware)
 	r.Use(middleware.Recoverer)
 	r.Use(compression.Middleware)
-	// Enforce the 2 MiB request-body cap globally (scan_handlers documents it).
-	r.Use(limitBodySize)
-	r.Use(r.securityHeadersMiddleware)
+	// Shared hardening stack: tracing, 2 MiB body cap, security headers,
+	// JWT revocation, audit logging. Same helper the NewWithMiddleware path
+	// uses, so the two constructors cannot drift apart again.
+	r.setupHardeningMiddleware()
 	r.Use(mw.CacheControl(mw.DefaultAPICache()))
 
 	// ETag + in-memory response cache for read-only endpoints
@@ -58,17 +57,6 @@ func (r *Router) setupMiddleware() {
 
 	r.useCORSFromConfig()
 	r.Use(middleware.Heartbeat("/health"))
-
-	// JWT blacklist — reject revoked tokens on all requests
-	if r.blacklist != nil {
-		r.Use(r.blacklist.Middleware)
-		r.Use(r.blacklist.MiddlewareWithUserRevocation)
-	}
-
-	// Audit logging — log all state-changing requests
-	if r.auditLogger != nil {
-		r.Use(mw.AuditMiddleware(r.auditLogger))
-	}
 
 	timeout := 30 * time.Second
 	r.Use(func(next http.Handler) http.Handler {
@@ -1690,7 +1678,13 @@ func (r *Router) authMiddleware(next http.Handler) http.Handler {
 				slog.Warn("auth: failed to acquire DB connection for RLS", "error", err)
 			} else {
 				defer conn.Release()
-				if _, err := conn.Exec(req.Context(), "SELECT app_auth.set_current_user_id($1)", claims.UserID); err != nil {
+				// app_auth.set_current_user_id uses set_config(..., is_local=true),
+				// which an autocommit Exec discards at statement commit — RLS would
+				// see a NULL identity on every subsequent query. Set at SESSION
+				// scope directly (mirrors middleware/auth.go:625). The cast to text
+				// also accepts non-UUID principals such as "local-dev".
+				if _, err := conn.Exec(req.Context(),
+					"SELECT set_config('app.current_user_id', $1::text, false)", claims.UserID); err != nil {
 					slog.Debug("auth: failed to set RLS session user", "error", err)
 				} else {
 					ctx = database.WithConn(ctx, conn)

@@ -20,7 +20,7 @@ func TestNewNVIDIANIMAdapter(t *testing.T) {
 	// build.nvidia.com quick-start example); build.nvidia.com/v1 is legacy.
 	assert.Equal(t, "https://integrate.api.nvidia.com/v1", n.baseURL)
 	assert.NotNil(t, n.httpClient)
-	assert.Equal(t, 120*time.Second, n.httpClient.Timeout)
+	assert.Equal(t, 300*time.Second, n.httpClient.Timeout)
 }
 
 func TestCalculateNIMCost_Llama405b(t *testing.T) {

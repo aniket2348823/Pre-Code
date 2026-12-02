@@ -87,6 +87,12 @@ type Options struct {
 	// Unified validation pipeline
 	Pipeline *pipeline.Pipeline
 
+	// Unified middleware pipeline (sanitise → scan → extract → …). Built once
+	// at startup and injected here so /api/v1/middleware/process runs the
+	// shared implementation instead of the router-local duplicate. Nil means
+	// the router falls back to that local implementation.
+	MiddlewarePipeline *mw.Pipeline
+
 	// Knowledge graph
 	Knowledge *knowledge.Graph
 
@@ -171,6 +177,7 @@ type Router struct {
 	validator         *schema.Validator
 	complianceChecker *compliance.Checker
 	pipeline          *pipeline.Pipeline
+	midPipeline       *mw.Pipeline
 	knowledge         *knowledge.Graph
 	skillEng          *skillengine.Engine
 	confidence        *confidence.Engine
@@ -193,6 +200,15 @@ type Router struct {
 	idempotency   *mw.IdempotencyMiddleware
 	responseCache *mw.ResponseCache
 	rlHeaders     *mw.RateLimitHeadersMiddleware
+
+	// auditSinkOverride replaces auditLogger as the sink for the route-level
+	// audit middleware. Tests inject a recorder here to assert that audit
+	// runs after authentication (and exactly once).
+	auditSinkOverride mw.AuditEventLogger
+
+	// requestIDMounted guards against double-mounting requestid.Middleware
+	// when both the shared hardening helper and the observability helper run.
+	requestIDMounted bool
 
 	// Login rate limiter (per-IP + per-email progressive lockout)
 	loginRateLimiter *mw.LoginRateLimiter
@@ -262,6 +278,7 @@ func newRouter(opts Options) *Router {
 		validator:               opts.Validator,
 		complianceChecker:       opts.Compliance,
 		pipeline:                opts.Pipeline,
+		midPipeline:             opts.MiddlewarePipeline,
 		knowledge:               opts.Knowledge,
 		skillEng:                opts.SkillEngine,
 		confidence:              opts.Confidence,
@@ -316,6 +333,18 @@ func (r *Router) initSecurityDependencies() {
 	}
 }
 
+// auditSink returns the sink the route-level audit middleware should use, or
+// nil when auditing is disabled (no database, no override).
+func (r *Router) auditSink() mw.AuditEventLogger {
+	if r.auditSinkOverride != nil {
+		return r.auditSinkOverride
+	}
+	if r.auditLogger == nil {
+		return nil
+	}
+	return r.auditLogger
+}
+
 // New creates a Router from an Options struct with the default middleware stack.
 func New(opts Options) *Router {
 	r := newRouter(opts)
@@ -323,7 +352,17 @@ func New(opts Options) *Router {
 	r.initHandlers()
 	r.setupMiddleware()
 
-	// Initialize WebSocket hub and handler
+	// WebSocket hub/handler wiring shared with NewWithMiddleware.
+	r.initWebSocket()
+
+	r.setupRoutes()
+	return r
+}
+
+// initWebSocket builds the WebSocket hub and handler. Both constructors call
+// it: keeping it out of New() alone meant the /ws route no-oped on any path
+// that used NewWithMiddleware.
+func (r *Router) initWebSocket() {
 	r.wsHub = websocket.NewHub(100)
 	go r.wsHub.Run()
 	r.wsHandler = websocket.NewHandler(r.wsHub, func(token string) (string, bool) {
@@ -336,9 +375,6 @@ func New(opts Options) *Router {
 		}
 		return claims.UserID, true
 	})
-
-	r.setupRoutes()
-	return r
 }
 
 // initHandlers builds deterministic engine handlers at construction time.

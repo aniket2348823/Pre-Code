@@ -485,7 +485,7 @@ func TestConn_Begin_ExistingCounter(t *testing.T) {
 	tx := &mockTx{}
 	ctx := WithTx(context.Background(), tx)
 	ctx = context.WithValue(ctx, ctxSavepointCounter{}, 5)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	stx, err := c.Begin(ctx)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -519,7 +519,7 @@ func TestConn_Begin_SavepointExecError(t *testing.T) {
 		},
 	}
 	ctx := WithTx(context.Background(), tx)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	_, err := c.Begin(ctx)
 	if err == nil {
 		t.Fatal("expected error from savepoint exec failure")
@@ -529,7 +529,7 @@ func TestConn_Begin_SavepointExecError(t *testing.T) {
 // --- ConnFromContext path (nil conn panics) ---
 
 func TestConn_QueryRow_ConnPathPanics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	ctx := WithConn(context.Background(), nil)
 	func() {
 		defer func() {
@@ -542,7 +542,7 @@ func TestConn_QueryRow_ConnPathPanics(t *testing.T) {
 }
 
 func TestConn_Query_ConnPathPanics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	ctx := WithConn(context.Background(), nil)
 	func() {
 		defer func() {
@@ -555,7 +555,7 @@ func TestConn_Query_ConnPathPanics(t *testing.T) {
 }
 
 func TestConn_Exec_ConnPathPanics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	ctx := WithConn(context.Background(), nil)
 	func() {
 		defer func() {
@@ -579,7 +579,7 @@ func TestConn_QueryRow_TxOverConn(t *testing.T) {
 	}
 	ctx := WithTx(context.Background(), tx)
 	ctx = WithConn(ctx, nil)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	row := c.QueryRow(ctx, "SELECT 1")
 	if row == nil {
 		t.Fatal("expected non-nil row")
@@ -599,7 +599,7 @@ func TestConn_Query_TxOverConn(t *testing.T) {
 	}
 	ctx := WithTx(context.Background(), tx)
 	ctx = WithConn(ctx, nil)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	rows, err := c.Query(ctx, "SELECT 1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -622,7 +622,7 @@ func TestConn_Exec_TxOverConn(t *testing.T) {
 	}
 	ctx := WithTx(context.Background(), tx)
 	ctx = WithConn(ctx, nil)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	_, err := c.Exec(ctx, "INSERT INTO test")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -662,7 +662,7 @@ func TestSavepointTx_Begin_NestedNaming(t *testing.T) {
 // --- NewConnWithThreshold ---
 
 func TestNewConnWithThreshold(t *testing.T) {
-	c := NewConnWithThreshold(nil, 200*time.Millisecond)
+	c := NewConnWithThreshold(nil, nil, 200*time.Millisecond)
 	if c == nil {
 		t.Fatal("NewConnWithThreshold returned nil")
 	}
@@ -672,21 +672,21 @@ func TestNewConnWithThreshold(t *testing.T) {
 }
 
 func TestNewConnWithThreshold_ZeroFallsBack(t *testing.T) {
-	c := NewConnWithThreshold(nil, 0)
+	c := NewConnWithThreshold(nil, nil, 0)
 	if c.slowQueryThreshold != 100*time.Millisecond {
 		t.Errorf("zero threshold should fallback to 100ms, got %v", c.slowQueryThreshold)
 	}
 }
 
 func TestNewConnWithThreshold_NegativeFallsBack(t *testing.T) {
-	c := NewConnWithThreshold(nil, -time.Second)
+	c := NewConnWithThreshold(nil, nil, -time.Second)
 	if c.slowQueryThreshold != 100*time.Millisecond {
 		t.Errorf("negative threshold should fallback to 100ms, got %v", c.slowQueryThreshold)
 	}
 }
 
 func TestNewConn_DefaultThreshold(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	if c.slowQueryThreshold != 100*time.Millisecond {
 		t.Errorf("default threshold = %v, want 100ms", c.slowQueryThreshold)
 	}
@@ -1369,7 +1369,7 @@ func TestConfigureSSL_MinVersion(t *testing.T) {
 // conn.go: constructors
 
 func TestNewConn(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	if c == nil {
 		t.Fatal("NewConn returned nil")
 	}
@@ -1379,7 +1379,7 @@ func TestNewConn(t *testing.T) {
 }
 
 func TestConn_Pool(t *testing.T) {
-	c := &Conn{pool: nil}
+	c := &Conn{pool: nil, cb: nil}
 	if c.Pool() != nil {
 		t.Fatal("expected nil pool")
 	}
@@ -1396,7 +1396,7 @@ func TestConn_QueryRow_TxPath(t *testing.T) {
 		},
 	}
 	ctx := WithTx(context.Background(), tx)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	row := c.QueryRow(ctx, "SELECT 1")
 	if row == nil {
 		t.Fatal("expected non-nil row")
@@ -1407,7 +1407,7 @@ func TestConn_QueryRow_TxPath(t *testing.T) {
 }
 
 func TestConn_QueryRow_PoolPath_Panics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	func() {
 		defer func() {
 			if r := recover(); r == nil {
@@ -1429,7 +1429,7 @@ func TestConn_Query_TxPath(t *testing.T) {
 		},
 	}
 	ctx := WithTx(context.Background(), tx)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	rows, err := c.Query(ctx, "SELECT 1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1443,7 +1443,7 @@ func TestConn_Query_TxPath(t *testing.T) {
 }
 
 func TestConn_Query_PoolPath_Panics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	func() {
 		defer func() {
 			if r := recover(); r == nil {
@@ -1465,7 +1465,7 @@ func TestConn_Exec_TxPath(t *testing.T) {
 		},
 	}
 	ctx := WithTx(context.Background(), tx)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	_, err := c.Exec(ctx, "INSERT INTO test")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1476,7 +1476,7 @@ func TestConn_Exec_TxPath(t *testing.T) {
 }
 
 func TestConn_Exec_PoolPath_Panics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	func() {
 		defer func() {
 			if r := recover(); r == nil {
@@ -1492,7 +1492,7 @@ func TestConn_Exec_PoolPath_Panics(t *testing.T) {
 func TestConn_Begin_TxPath(t *testing.T) {
 	tx := &mockTx{}
 	ctx := WithTx(context.Background(), tx)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	stx, err := c.Begin(ctx)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1510,7 +1510,7 @@ func TestConn_Begin_TxPath(t *testing.T) {
 func TestConn_Begin_TxPath_Nested(t *testing.T) {
 	tx := &mockTx{}
 	ctx := WithTx(context.Background(), tx)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	stx, err := c.Begin(ctx)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1537,7 +1537,7 @@ func TestConn_Begin_TxPath_Nested(t *testing.T) {
 }
 
 func TestConn_Begin_PoolPath_Panics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	func() {
 		defer func() {
 			if r := recover(); r == nil {
@@ -1622,7 +1622,7 @@ func TestSavepointTx_Begin_TripleNest(t *testing.T) {
 // conn.go: HealthCheck / Close panics
 
 func TestConn_HealthCheck_PoolPath_Panics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	func() {
 		defer func() {
 			if r := recover(); r == nil {
@@ -1634,7 +1634,7 @@ func TestConn_HealthCheck_PoolPath_Panics(t *testing.T) {
 }
 
 func TestConn_Close_PoolPath_Panics(t *testing.T) {
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	func() {
 		defer func() {
 			if r := recover(); r == nil {

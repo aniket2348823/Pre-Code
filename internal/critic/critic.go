@@ -8,6 +8,7 @@ package critic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -34,6 +35,14 @@ type CritiqueResult struct {
 	Model        string      `json:"model"`    // which model produced the response
 	CriticModel  string      `json:"critic_model"`
 	Latency      float64     `json:"latency_ms"`
+	// Degraded is true when the critic could not produce a parseable evaluation.
+	// A degraded result is always Reject=true and must never be read as a pass.
+	Degraded bool `json:"degraded,omitempty"`
+	// Reason explains a degraded evaluation or an exhausted retry loop.
+	Reason string `json:"reason,omitempty"`
+	// RejectedAfterRetries is true when EvaluateWithRetry exhausted every
+	// attempt with the response still rejected.
+	RejectedAfterRetries bool `json:"rejected_after_retries,omitempty"`
 }
 
 // RetryFeedback is the structured feedback injected into the primary LLM on retry.
@@ -90,6 +99,20 @@ type Pipeline struct {
 	config *Config
 }
 
+// ErrNoRouter is returned when a critique is attempted without an LLM router.
+// Callers should treat it as "critique stage skipped", not as a failed review.
+var ErrNoRouter = errors.New("critic: no LLM router configured")
+
+// ErrNilContext is returned when Evaluate is called with a nil context.
+var ErrNilContext = errors.New("critic: nil context")
+
+// ErrNoJSON is returned when the critic response contains no JSON object.
+var ErrNoJSON = errors.New("critic: no JSON object found in critic response")
+
+// ErrRejectedAfterRetries is returned by EvaluateWithRetry when every attempt
+// was rejected. The returned response text must not be treated as accepted.
+var ErrRejectedAfterRetries = errors.New("critic: response rejected after retries exhausted")
+
 // NewPipeline creates a critic pipeline with the given router and config.
 func NewPipeline(router *llm.ModelRouter, cfg *Config) *Pipeline {
 	if cfg == nil {
@@ -101,9 +124,21 @@ func NewPipeline(router *llm.ModelRouter, cfg *Config) *Pipeline {
 	}
 }
 
+// HasRouter reports whether the pipeline can actually reach an LLM.
+func (p *Pipeline) HasRouter() bool { return p != nil && p.router != nil }
+
 // Evaluate runs the critic on a primary LLM response. Returns the critique
 // result and whether the response should be accepted.
 func (p *Pipeline) Evaluate(ctx context.Context, request string, response string, taskType string) (*CritiqueResult, error) {
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("critic: evaluation cancelled: %w", err)
+	}
+	if p == nil || p.router == nil {
+		return nil, ErrNoRouter
+	}
 	start := time.Now()
 
 	// Build the critic prompt
@@ -126,22 +161,27 @@ func (p *Pipeline) Evaluate(ctx context.Context, request string, response string
 	// Parse the critique
 	result, err := p.parseCritique(resp.Content)
 	if err != nil {
-		slog.Warn("critic: failed to parse critique, accepting response", "error", err)
+		// Fail closed: unparseable critic output is NOT a passing review. Never
+		// fabricate a score/grade. Mark the result degraded and rejected so
+		// callers cannot mistake it for an accepted response.
+		slog.Warn("critic: failed to parse critique, rejecting response (fail closed)", "error", err)
 		return &CritiqueResult{
-			OverallScore: 0.8,
-			Grade:        "B+",
-			Reject:       false,
+			OverallScore: 0,
+			Grade:        "F",
+			Reject:       true,
+			Degraded:     true,
+			Reason:       "critique parse failed: " + err.Error(),
 			Model:        resp.Model,
 			CriticModel:  resp.Model,
 			Latency:      float64(time.Since(start).Milliseconds()),
-			Feedback:     "Critique parsing failed, defaulting to accept",
+			Feedback:     "Critique output could not be parsed; response rejected (fail closed)",
 		}, nil
 	}
 
 	result.Model = resp.Model
 	result.CriticModel = resp.Model
 	result.Latency = float64(time.Since(start).Milliseconds())
-	result.Reject = result.OverallScore < p.config.Threshold
+	result.Reject = result.Degraded || result.OverallScore < p.config.Threshold
 
 	slog.Info("critic: evaluation complete",
 		"score", result.OverallScore,
@@ -174,7 +214,15 @@ func (p *Pipeline) EvaluateWithRetry(ctx context.Context, request string, respon
 		}
 		currentResponse = newResponse
 	}
-	return currentResponse, lastCritique, nil
+
+	// Every attempt rejected: the caller must not treat the returned text as
+	// accepted. Surface both a sentinel error and a flag on the result.
+	if lastCritique == nil {
+		return currentResponse, nil, fmt.Errorf("%w: no critique produced", ErrRejectedAfterRetries)
+	}
+	lastCritique.RejectedAfterRetries = true
+	return currentResponse, lastCritique, fmt.Errorf("%w: %d attempts, last score %.2f (%s)",
+		ErrRejectedAfterRetries, p.config.MaxRetries+1, lastCritique.OverallScore, lastCritique.Grade)
 }
 
 // BuildRetryFeedback constructs the feedback string for retry generation.
@@ -241,7 +289,7 @@ func (p *Pipeline) parseCritique(content string) (*CritiqueResult, error) {
 	start := strings.Index(content, "{")
 	end := strings.LastIndex(content, "}")
 	if start == -1 || end == -1 || end <= start {
-		return nil, fmt.Errorf("no JSON object found in critic response")
+		return nil, ErrNoJSON
 	}
 	content = content[start : end+1]
 

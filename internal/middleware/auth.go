@@ -4,11 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/vigilagent/vigilagent/internal/auth"
 	"github.com/vigilagent/vigilagent/internal/config"
 	"github.com/vigilagent/vigilagent/internal/database"
@@ -18,31 +25,152 @@ import (
 // --- API Key Authentication ---
 
 // localDevKey is the literal API key the VS Code extension wizard stores when
-// the user picks "Local development (no API key needed)". The backend only
-// accepts it in development environments (see AllowLocalDev) — production
-// deployments keep rejecting it.
+// the user picks "Local development (no API key needed)".
 const localDevKey = "local-dev"
+
+const (
+	// allowLocalDevEnv is the explicit opt-in required before the "local-dev"
+	// bypass is honored. Without it the bypass is inert even when the server
+	// enables it for a development build.
+	allowLocalDevEnv = "VIGILAGENT_ALLOW_LOCAL_DEV"
+	// rotationGraceEnv overrides the rotation grace window as a Go duration
+	// (e.g. "15m", "1h").
+	rotationGraceEnv = "VIGILAGENT_API_KEY_ROTATION_GRACE"
+	// defaultRotationGrace keeps a rotated-out key usable for a bounded window
+	// after rotation so in-flight clients can pick up the new key.
+	defaultRotationGrace = 15 * time.Minute
+)
+
+// errNoKeyStore is returned when the middleware was built without a database
+// handle (nil pool). Callers fail closed.
+var errNoKeyStore = errors.New("api-key: no database handle configured")
+
+// apiKeyStore is the subset of *database.Conn used to authenticate API keys.
+// It exists so tests can inject a fake that observes query shape and row count.
+type apiKeyStore interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
 
 // APIKeyAuth provides DB-backed API key authentication.
 type APIKeyAuth struct {
 	pool *database.Conn
+	// store is the query surface. It is a.pool in production and a fake in
+	// tests; keeping it separate lets the lookup strategy be exercised without
+	// a live PostgreSQL.
+	store apiKeyStore
 
 	// allowLocalDev accepts the literal key "local-dev" without a DB lookup.
 	// This backs the extension's "Local development (no API key needed)"
-	// wizard option and must ONLY be enabled in development environments.
+	// wizard option. It is only one of two gates: the environment must opt in
+	// via VIGILAGENT_ALLOW_LOCAL_DEV=true AND the request must originate from a
+	// loopback address (see localDevPermitted).
 	allowLocalDev bool
+
+	// rotationGrace bounds how long a rotated-out key remains valid.
+	rotationGrace time.Duration
+
+	// compare is the bcrypt verification used as the final, constant-time check.
+	// It is auth.APIKeyService.VerifyKey in production; tests replace it to count
+	// comparisons (bcrypt cost is deliberately expensive, so callers must not run
+	// it once per stored row).
+	compare func(plaintext, hash string) bool
+
+	// lookup column bootstrap state. The DDL below is idempotent and applied
+	// lazily on first use so no migration rewrite/ordering change is needed.
+	schemaMu    sync.Mutex
+	schemaTried time.Time
+	lookupReady bool
+	schemaErr   error
 }
 
 // NewAPIKeyAuth creates a new API key auth middleware.
 func NewAPIKeyAuth(pool *database.Conn) *APIKeyAuth {
-	return &APIKeyAuth{pool: pool}
+	a := &APIKeyAuth{
+		pool:          pool,
+		rotationGrace: rotationGraceFromEnv(),
+	}
+	if pool != nil {
+		a.store = pool
+	}
+	return a
 }
 
-// AllowLocalDev enables the "local-dev" development key bypass. It is the
-// caller's responsibility to only call this in development environments;
-// the bypass is inert (still rejected) unless enabled here.
+// newAPIKeyAuthWithStore builds a middleware over an explicit query surface.
+// Used by tests to assert query shape/row counts without a live database.
+func newAPIKeyAuthWithStore(store apiKeyStore) *APIKeyAuth {
+	a := &APIKeyAuth{rotationGrace: rotationGraceFromEnv()}
+	if c, ok := store.(*database.Conn); ok {
+		a.pool = c
+	}
+	a.store = store
+	return a
+}
+
+// AllowLocalDev enables the "local-dev" development key bypass. Enabling it is
+// necessary but not sufficient: Authenticate additionally requires
+// VIGILAGENT_ALLOW_LOCAL_DEV=true and a loopback RemoteAddr.
 func (a *APIKeyAuth) AllowLocalDev() {
 	a.allowLocalDev = true
+}
+
+// SetRotationGrace overrides how long a rotated-out key stays valid during the
+// rotation grace window. A non-positive duration restores the default (15m).
+// Configuration wiring lives in rotationGraceFromEnv so the middleware needs no
+// new config field.
+func (a *APIKeyAuth) SetRotationGrace(d time.Duration) {
+	if d <= 0 {
+		d = defaultRotationGrace
+	}
+	a.rotationGrace = d
+}
+
+// rotationGraceFromEnv reads VIGILAGENT_API_KEY_ROTATION_GRACE, defaulting to
+// 15 minutes when unset or unparseable.
+func rotationGraceFromEnv() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(rotationGraceEnv)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+		slog.Warn("api-key: ignoring invalid rotation grace", "env", rotationGraceEnv, "value", raw)
+	}
+	return defaultRotationGrace
+}
+
+// grace returns the configured grace window, never zero.
+func (a *APIKeyAuth) grace() time.Duration {
+	if a.rotationGrace <= 0 {
+		return defaultRotationGrace
+	}
+	return a.rotationGrace
+}
+
+// localDevPermitted applies the two additional gates for the "local-dev" key:
+// an explicit environment opt-in and a loopback peer.
+func localDevPermitted(remoteAddr string) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(allowLocalDevEnv)))
+	if v != "true" && v != "1" {
+		return false
+	}
+	return isLoopbackAddr(remoteAddr)
+}
+
+// isLoopbackAddr reports whether remoteAddr (host:port, or a bare host) is a
+// loopback peer: 127.0.0.0/8, ::1, or an IPv4-mapped loopback address.
+func isLoopbackAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4[0] == 127
+	}
+	return ip.Equal(net.IPv6loopback)
 }
 
 // hashKey returns the plain SHA-256 hex digest of a key. Retained for test
@@ -54,17 +182,192 @@ func hashKey(plaintext string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// findAPIKeyByHash retrieves the stored key row whose bcrypt hash matches the
-// presented key. Keys are stored as bcrypt(SHA-256(plaintext)) (see
-// auth.GenerateKey), so a direct key_hash equality lookup can never match —
-// scan the active keys and bcrypt-compare in constant time. Returns
-// (rowFound, err); rowFound=false + nil means no match.
+// compareKey runs the constant-time bcrypt comparison of a presented key
+// against a stored hash.
+func (a *APIKeyAuth) compareKey(plaintext, hash string) bool {
+	if a.compare != nil {
+		return a.compare(plaintext, hash)
+	}
+	return auth.NewAPIKeyService("").VerifyKey(plaintext, hash)
+}
+
+// ensureLookupSchema adds the nullable key_lookup column and its indexes when
+// absent. It is idempotent (ADD COLUMN IF NOT EXISTS / CREATE INDEX IF NOT
+// EXISTS), runs at most once per 5 minutes, and degrades gracefully: if the DDL
+// fails (e.g. the runtime role cannot ALTER the table) the middleware keeps the
+// legacy bcrypt scan, so no feature is lost.
+//
+// The same objects are now created canonically by migration 000003. This
+// idempotent bootstrap is retained as a defensive fallback for databases set
+// up outside the migration runner (e.g. the 1-click Supabase script) and
+// because the middleware test contract asserts these three statements.
+func (a *APIKeyAuth) ensureLookupSchema(ctx context.Context) error {
+	a.schemaMu.Lock()
+	defer a.schemaMu.Unlock()
+
+	if a.lookupReady {
+		return nil
+	}
+	if !a.schemaTried.IsZero() && time.Since(a.schemaTried) < 5*time.Minute {
+		return a.schemaErr
+	}
+	a.schemaTried = time.Now()
+
+	if a.store == nil {
+		a.schemaErr = errNoKeyStore
+		return a.schemaErr
+	}
+
+	// The bootstrap must not be cancelled by the first caller's request, and a
+	// stuck ALTER must not hold the request forever.
+	ddlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	statements := []string{
+		`ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS key_lookup VARCHAR(64)`,
+		`CREATE INDEX IF NOT EXISTS idx_api_keys_key_lookup ON api_keys (key_lookup) WHERE key_lookup IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_api_keys_key_lookup_pending ON api_keys (is_active) WHERE key_lookup IS NULL`,
+	}
+	for _, stmt := range statements {
+		if _, err := a.store.Exec(ddlCtx, stmt); err != nil {
+			a.schemaErr = err
+			slog.Warn("api-key: key_lookup bootstrap failed, using legacy bcrypt scan", "error", err)
+			return err
+		}
+	}
+	a.schemaErr = nil
+	a.lookupReady = true
+	return nil
+}
+
+// disableLookup permanently falls back to the legacy scan for this process
+// when the column turns out to be missing (schema drift after a successful DDL
+// probe, e.g. a rollback in another environment).
+func (a *APIKeyAuth) disableLookup(err error) {
+	a.schemaMu.Lock()
+	a.lookupReady = false
+	a.schemaErr = err
+	a.schemaTried = time.Now()
+	a.schemaMu.Unlock()
+}
+
+// isUndefinedColumn reports PostgreSQL error 42703 (undefined_column).
+func isUndefinedColumn(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42703"
+}
+
+// findAPIKeyByHash resolves the stored key row for a presented plaintext key.
+//
+// Fast path: key_lookup = HMAC-SHA256(plaintext) (peppered, see
+// auth.SHA256Hash) is an indexed equality lookup returning at most one row,
+// followed by exactly one bcrypt verify as the authoritative check. A single
+// round trip also reports whether any row still lacks a key_lookup value, so an
+// unknown key costs one indexed query and no bcrypt. Rows created before the
+// column existed (or by a writer that has not been taught the column) have
+// key_lookup = NULL; they are found by the legacy scan, which only runs while
+// such rows exist, and are backfilled on the successful request so every key
+// converges on the fast path.
+//
+// Returns (rowFound, row, err); rowFound=false + nil means no match.
 func (a *APIKeyAuth) findAPIKeyByHash(ctx context.Context, plaintext string) (bool, apiKeyRow, error) {
-	rows, err := a.pool.Query(ctx, `
+	store := a.store
+	if store == nil {
+		return false, apiKeyRow{}, errNoKeyStore
+	}
+
+	if err := a.ensureLookupSchema(ctx); err == nil {
+		row, pending, err := a.lookupKey(ctx, store, auth.SHA256Hash(plaintext))
+		switch {
+		case err == nil && row != nil:
+			// Final, constant-time verification against the bcrypt hash. The
+			// lookup digest is only an index; bcrypt stays authoritative.
+			if a.compareKey(plaintext, row.keyHash) {
+				return true, *row, nil
+			}
+			return false, apiKeyRow{}, nil
+		case err == nil:
+			// Indexed miss. Authoritative when every row is backfilled.
+			if !pending {
+				return false, apiKeyRow{}, nil
+			}
+		case isUndefinedColumn(err):
+			a.disableLookup(err)
+		default:
+			return false, apiKeyRow{}, err
+		}
+	}
+
+	return a.legacyScan(ctx, store, plaintext)
+}
+
+// lookupKey runs the indexed equality lookup against key_lookup and reports
+// whether unbackfilled rows remain. Both answers come from one statement so an
+// unknown key never costs more than a single indexed round trip.
+func (a *APIKeyAuth) lookupKey(ctx context.Context, store apiKeyStore, lookup string) (*apiKeyRow, bool, error) {
+	var (
+		id      string
+		userID  string
+		keyHash string
+		active  bool
+		expires *time.Time
+		scopes  []string
+		pending bool
+	)
+	err := store.QueryRow(ctx, `
+		WITH m AS (
+			SELECT id, user_id, key_hash, is_active, expires_at, scopes
+			FROM api_keys
+			WHERE key_lookup = $1 AND is_active = TRUE
+			LIMIT 1
+		), p AS (
+			SELECT EXISTS (SELECT 1 FROM api_keys WHERE key_lookup IS NULL) AS pending
+		)
+		SELECT COALESCE(m.id::text, ''), COALESCE(m.user_id::text, ''),
+		       COALESCE(m.key_hash, ''), COALESCE(m.is_active, FALSE),
+		       m.expires_at, COALESCE(m.scopes, '[]'::jsonb), p.pending
+		FROM p LEFT JOIN m ON TRUE
+	`, lookup).Scan(&id, &userID, &keyHash, &active, &expires, &scopes, &pending)
+	if err != nil {
+		return nil, false, err
+	}
+	if id == "" {
+		return nil, pending, nil
+	}
+	return &apiKeyRow{
+		id:       id,
+		userID:   userID,
+		keyHash:  keyHash,
+		isActive: active,
+		expires:  expires,
+		scopes:   scopes,
+	}, pending, nil
+}
+
+// legacyScan bcrypt-compares the presented key against every candidate row.
+//
+// This is the original behaviour and is retained for keys created before the
+// key_lookup column existed. It is scoped to rows with key_lookup IS NULL so
+// the candidate set shrinks monotonically as keys are backfilled; only when the
+// column is unavailable does it degrade to a full scan of active keys.
+func (a *APIKeyAuth) legacyScan(ctx context.Context, store apiKeyStore, plaintext string) (bool, apiKeyRow, error) {
+	query := `
 		SELECT id, user_id, key_hash, is_active, expires_at, scopes
 		FROM api_keys
 		WHERE is_active = TRUE
-	`)
+	`
+	a.schemaMu.Lock()
+	ready := a.lookupReady
+	a.schemaMu.Unlock()
+	if ready {
+		query = `
+			SELECT id, user_id, key_hash, is_active, expires_at, scopes
+			FROM api_keys
+			WHERE is_active = TRUE AND key_lookup IS NULL
+		`
+	}
+
+	rows, err := store.Query(ctx, query)
 	if err != nil {
 		return false, apiKeyRow{}, err
 	}
@@ -78,7 +381,8 @@ func (a *APIKeyAuth) findAPIKeyByHash(ctx context.Context, plaintext string) (bo
 		// Constant-time bcrypt comparison against the stored hash. The digest is
 		// pre-hashed with SHA-256 before bcrypt by auth.GenerateKey; VerifyKey
 		// recomputes that digest internally.
-		if auth.NewAPIKeyService("").VerifyKey(plaintext, row.keyHash) {
+		if a.compareKey(plaintext, row.keyHash) {
+			a.backfillLookup(ctx, store, row.id, plaintext, ready)
 			return true, row, nil
 		}
 	}
@@ -86,6 +390,23 @@ func (a *APIKeyAuth) findAPIKeyByHash(ctx context.Context, plaintext string) (bo
 		return false, apiKeyRow{}, err
 	}
 	return false, apiKeyRow{}, nil
+}
+
+// backfillLookup writes the deterministic lookup digest for a key that was
+// matched by the legacy scan, so the next request takes the indexed path.
+// Best effort: a failure only means the next request scans again.
+func (a *APIKeyAuth) backfillLookup(ctx context.Context, store apiKeyStore, id, plaintext string, columnExists bool) {
+	if !columnExists {
+		return
+	}
+	wCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if _, err := store.Exec(wCtx,
+		`UPDATE api_keys SET key_lookup = $1 WHERE id = $2 AND key_lookup IS NULL`,
+		auth.SHA256Hash(plaintext), id,
+	); err != nil {
+		slog.Debug("api-key: key_lookup backfill failed", "error", err, "key_id", id)
+	}
 }
 
 // apiKeyRow is the minimal set of columns needed to authenticate an API key.
@@ -96,6 +417,18 @@ type apiKeyRow struct {
 	isActive bool
 	expires  *time.Time
 	scopes   []string
+}
+
+// db returns the query surface, preferring an injected store (tests) and
+// falling back to the pool handle.
+func (a *APIKeyAuth) db() apiKeyStore {
+	if a.store != nil {
+		return a.store
+	}
+	if a.pool != nil {
+		return a.pool
+	}
+	return nil
 }
 
 // Authenticate validates an API key and returns user claims.
@@ -109,11 +442,19 @@ func (a *APIKeyAuth) Authenticate(r *http.Request) (*auth.Claims, error) {
 
 	// Local-development mode: the extension's wizard stores the literal key
 	// "local-dev" when "Local development (no API key needed)" is selected.
-	// Accept it without a DB lookup, but ONLY when the server explicitly
-	// enabled the bypass (development environments). Wildcard scope so the
-	// full extension surface (scan/review/deep-analyze) is usable locally.
+	// Accept it without a DB lookup only when the bypass was enabled AND the
+	// environment explicitly opted in (VIGILAGENT_ALLOW_LOCAL_DEV=true) AND the
+	// peer is loopback. Wildcard scope so the full extension surface
+	// (scan/review/deep-analyze) is usable locally; the two extra gates keep a
+	// default-configured non-production deployment from exposing admin to the
+	// network.
 	if plaintext == localDevKey {
 		if !a.allowLocalDev {
+			return nil, ErrInvalidAPIKey
+		}
+		if !localDevPermitted(r.RemoteAddr) {
+			slog.Warn("api-key: local-dev key rejected (requires "+allowLocalDevEnv+"=true and a loopback peer)",
+				"remote_addr", r.RemoteAddr)
 			return nil, ErrInvalidAPIKey
 		}
 		slog.Debug("api-key: local development key accepted", "key", localDevKey)
@@ -126,9 +467,13 @@ func (a *APIKeyAuth) Authenticate(r *http.Request) (*auth.Claims, error) {
 		}, nil
 	}
 
-	// Keys are stored as bcrypt(SHA-256(plaintext)) (see auth.GenerateKey), so a
-	// direct key_hash equality lookup can never match. Scan the user's active
-	// keys and bcrypt-compare in constant time.
+	store := a.db()
+	if store == nil {
+		return nil, ErrInvalidAPIKey
+	}
+
+	// Resolve the key: one indexed key_lookup query + one bcrypt verify for
+	// every key created since the lookup column exists, legacy scan otherwise.
 	found, row, err := a.findAPIKeyByHash(r.Context(), plaintext)
 	if err != nil {
 		slog.Warn("api-key: lookup failed", "error", err)
@@ -138,15 +483,22 @@ func (a *APIKeyAuth) Authenticate(r *http.Request) (*auth.Claims, error) {
 	id, userID, isActive, expires, scopes := row.id, row.userID, row.isActive, row.expires, row.scopes
 
 	if !found {
-		// Key hash not found — could be an old rotated key still valid during grace period.
-		// The rotation token is stored as HMAC(SHA-256(plaintext)); compare directly.
+		// Key hash not found — could be an old rotated key still valid during the
+		// rotation grace window. The rotation token is stored as HMAC(SHA-256(plaintext));
+		// compare directly. The window is enforced in SQL so a rotated row cannot
+		// stay valid forever, and inactive rows are excluded.
 		rotHash := auth.SHA256Hash(plaintext)
 		rotQuery := `
 			SELECT id, user_id, is_active, expires_at, scopes
 			FROM api_keys
-			WHERE rotation_token_hash = $1 AND rotated_at IS NOT NULL
+			WHERE rotation_token_hash = $1
+			  AND rotated_at IS NOT NULL
+			  AND rotated_at > NOW() - $2::interval
+			  AND is_active = TRUE
 		`
-		err2 := a.pool.QueryRow(r.Context(), rotQuery, rotHash).Scan(
+		grace := a.grace()
+		err2 := store.QueryRow(r.Context(), rotQuery, rotHash,
+			fmt.Sprintf("%d seconds", int64(grace/time.Second))).Scan(
 			&id, &userID, &isActive, &expires, &scopes,
 		)
 		if err2 != nil {
@@ -172,11 +524,11 @@ func (a *APIKeyAuth) Authenticate(r *http.Request) (*auth.Claims, error) {
 		// #nosec context_leak: background context for long-running startup/worker/lifecycle code - no request context exists here
 		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = a.pool.Exec(bgCtx, `UPDATE api_keys SET last_used_at = NOW() WHERE id = $1`, id)
+		_, _ = store.Exec(bgCtx, `UPDATE api_keys SET last_used_at = NOW() WHERE id = $1`, id)
 	}()
 
 	var role string
-	err = a.pool.QueryRow(r.Context(), `SELECT role FROM users WHERE id = $1`, userID).Scan(&role)
+	err = store.QueryRow(r.Context(), `SELECT role FROM users WHERE id = $1`, userID).Scan(&role)
 	if err != nil {
 		// Fail closed: a DB error while resolving the role must not silently
 		// downgrade (or widen) access. Return the error to reject the request.

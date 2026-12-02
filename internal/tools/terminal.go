@@ -71,12 +71,32 @@ func validateCommand(command string, security *CommandSecurityConfig) error {
 	return nil
 }
 
-// rejectShellInjection rejects commands that use shell metacharacters to chain
-// or substitute arbitrary commands.
+// rejectShellInjection rejects commands containing anything beyond a conservative
+// set of shell-safe characters.
+//
+// A denylist is not sufficient here: the strict-mode allowlist gates only the
+// first token, while the full string is passed to `sh -c` / `cmd /c`. Single
+// `&`, newlines, parentheses, `%` (Windows env expansion), and quotes are all
+// usable to chain or substitute commands but were absent from the old denylist.
+// An allowlist closes the whole class instead of one token at a time.
 func rejectShellInjection(command string) error {
-	for _, tok := range []string{";", "&&", "||", "|", ">", "<", "`", "$(", "${"} {
-		if strings.Contains(command, tok) {
-			return fmt.Errorf("command contains shell metacharacter %q which is not allowed in strict (allowlist) mode", tok)
+	// Windows-specific metacharacters that can be used for injection in cmd.exe
+	// ^ (escape), % (env var), & (command chaining), | (pipe), ( ) (grouping),
+	// > < (redirection), ! (delayed expansion), " (quotes), ' (quotes),
+	// ; (command separator), , (comma in FOR loops), * ? (wildcards in some contexts)
+	const windowsMetachars = "^%&|()<>!\"';,*?`~"
+	
+	for _, r := range command {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			continue
+		case r == ' ' || r == '-' || r == '_' || r == '/' || r == '.' ||
+			r == ',' || r == ':' || r == '=' || r == '+' || r == '@' || r == '#':
+			continue
+		case strings.ContainsRune(windowsMetachars, r):
+			return fmt.Errorf("command contains Windows metacharacter %q which is not allowed in strict (allowlist) mode", r)
+		default:
+			return fmt.Errorf("command contains character %q which is not allowed in strict (allowlist) mode", r)
 		}
 	}
 	return nil

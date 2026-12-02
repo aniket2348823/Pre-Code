@@ -959,3 +959,347 @@ func TestFormatConfidenceSummaryNoData(t *testing.T) {
 		t.Error("expected 'No confidence data' message")
 	}
 }
+
+// ─── Failed Analysis Is Never A Pass ─────────────────────────────────────
+
+// TestBackendErrorBodyNeverReachesToolOutput: a non-200 upstream body can
+// carry provider prose and key fragments. Only status + error code may be
+// surfaced to the host agent (the body goes to the server-side debug log).
+func TestBackendErrorBodyNeverReachesToolOutput(t *testing.T) {
+	const leakedBody = "provider sk-live-SECRET-4242: Authorization failed for project acme"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": map[string]interface{}{
+				"code":    "AUTH_011",
+				"message": leakedBody,
+			},
+		})
+	}))
+	defer backend.Close()
+
+	srv := NewServer(backend.URL, "va_test_key", "")
+	result, err := srv.handleVerify(context.Background(), newTestRequest("vigil_verify", map[string]interface{}{
+		"code": "func main() {}",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !result.IsError {
+		t.Fatal("expected an error result for the failed analysis")
+	}
+
+	text := extractText(t, result)
+	if !strings.Contains(text, "backend error: 403 (AUTH_011)") {
+		t.Errorf("expected 'backend error: 403 (AUTH_011)', got: %s", text)
+	}
+	for _, leak := range []string{"SECRET-4242", "sk-live", "Authorization failed", "acme", leakedBody} {
+		if strings.Contains(text, leak) {
+			t.Errorf("upstream body leaked into tool output (%q): %s", leak, text)
+		}
+	}
+}
+
+// TestBackendErrorFallsBackToStatusCode: when the body carries no usable code
+// (or only provider prose), the status-derived code is used.
+func TestBackendErrorFallsBackToStatus(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom: sk-live-SECRET-9999 exploded", http.StatusBadGateway)
+	}))
+	defer backend.Close()
+
+	srv := NewServer(backend.URL, "va_test_key", "")
+	result, err := srv.handleScan(context.Background(), newTestRequest("vigil_scan", map[string]interface{}{
+		"code": "func main() {}",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	text := extractText(t, result)
+	if !strings.Contains(text, "backend error: 502 (bad_gateway)") {
+		t.Errorf("expected status fallback code, got: %s", text)
+	}
+	if strings.Contains(text, "SECRET-9999") || strings.Contains(text, "exploded") {
+		t.Errorf("upstream body leaked into tool output: %s", text)
+	}
+}
+
+// degradedReviewJSON is a review response from a run where the deterministic
+// scanner did not run and no reviewer produced a verdict.
+const degradedReviewJSON = `{
+  "scanned": false,
+  "verdict": "no_verdict",
+  "degraded": ["reviewers: provider unavailable (nvidia_nim timeout)", "scan: engine skipped"],
+  "suggestions": [],
+  "deterministic_findings": [],
+  "reviewers": [{"name": "security", "role": "Principal Security Architect", "verdict": "no_verdict", "findings": [], "suggestions": []}],
+  "confidence": {"grade": "A", "confidence": 0.99, "reason": "no evidence"},
+  "summary": "Review completed."
+}`
+
+func degradedBackend(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, degradedReviewJSON)
+	}))
+}
+
+func assertIncomplete(t *testing.T, tool, text string) {
+	t.Helper()
+	if !strings.Contains(strings.ToLower(text), "analysis incomplete") {
+		t.Errorf("%s: expected an 'analysis incomplete' notice, got: %s", tool, text)
+	}
+	if !strings.Contains(text, "provider unavailable (nvidia_nim timeout)") {
+		t.Errorf("%s: expected degraded reason in output, got: %s", tool, text)
+	}
+	if !strings.Contains(text, "engine skipped") {
+		t.Errorf("%s: expected every degraded reason in output, got: %s", tool, text)
+	}
+	if strings.Contains(text, "✅ No suggestions") || strings.Contains(text, "✅ No issues found") {
+		t.Errorf("%s: degraded run reported as a pass: %s", tool, text)
+	}
+}
+
+// TestDegradedReviewToolsSayIncomplete: vigil_verify, vigil_review,
+// vigil_confidence, vigil_improve and vigil_suggest must all flag a degraded
+// run instead of rendering it as a pass.
+func TestDegradedReviewToolsSayIncomplete(t *testing.T) {
+	backend := degradedBackend(t)
+	defer backend.Close()
+	srv := NewServer(backend.URL, "va_test_key", "")
+	ctx := context.Background()
+
+	verifyRes, err := srv.handleVerify(ctx, newTestRequest("vigil_verify", map[string]interface{}{"code": "func main() {}"}))
+	if err != nil {
+		t.Fatalf("handleVerify: %v", err)
+	}
+	assertIncomplete(t, "vigil_verify", extractText(t, verifyRes))
+
+	// Structured verify output must also carry the machine-readable signals.
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(extractText(t, verifyRes)), &parsed); err != nil {
+		t.Fatalf("vigil_verify output is not JSON: %v", err)
+	}
+	if parsed["incomplete"] != true {
+		t.Errorf("expected incomplete=true, got %v", parsed["incomplete"])
+	}
+	if parsed["status"] != "incomplete" {
+		t.Errorf("expected status=incomplete, got %v", parsed["status"])
+	}
+	if parsed["verdict"] != "no_verdict" {
+		t.Errorf("expected verdict=no_verdict, got %v", parsed["verdict"])
+	}
+
+	reviewRes, err := srv.handleReview(ctx, newTestRequest("vigil_review", map[string]interface{}{"code": "func main() {}"}))
+	if err != nil {
+		t.Fatalf("handleReview: %v", err)
+	}
+	assertIncomplete(t, "vigil_review", extractText(t, reviewRes))
+
+	confRes, err := srv.handleConfidence(ctx, newTestRequest("vigil_confidence", map[string]interface{}{"code": "func main() {}"}))
+	if err != nil {
+		t.Fatalf("handleConfidence: %v", err)
+	}
+	assertIncomplete(t, "vigil_confidence", extractText(t, confRes))
+
+	suggestRes, err := srv.handleSuggest(ctx, newTestRequest("vigil_suggest", map[string]interface{}{"code": "func main() {}"}))
+	if err != nil {
+		t.Fatalf("handleSuggest: %v", err)
+	}
+	assertIncomplete(t, "vigil_suggest", extractText(t, suggestRes))
+
+	improveRes, err := srv.handleImprove(ctx, newTestRequest("vigil_improve", map[string]interface{}{"code": "func main() {}"}))
+	if err != nil {
+		t.Fatalf("handleImprove: %v", err)
+	}
+	assertIncomplete(t, "vigil_improve", extractText(t, improveRes))
+}
+
+// TestCompleteReviewStillPasses: the incompleteness guard must not turn a
+// clean, fully-executed run into a warning.
+func TestCompleteReviewStillPasses(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"scanned": true, "verdict": "pass", "suggestions": [],
+			"confidence": {"grade": "A", "confidence": 0.97},
+			"reviewers": [{"name": "security", "verdict": "pass", "findings": []}]}`)
+	}))
+	defer backend.Close()
+
+	srv := NewServer(backend.URL, "va_test_key", "")
+	result, err := srv.handleSuggest(context.Background(), newTestRequest("vigil_suggest", map[string]interface{}{"code": "func main() {}"}))
+	if err != nil {
+		t.Fatalf("handleSuggest: %v", err)
+	}
+	text := extractText(t, result)
+	if strings.Contains(strings.ToLower(text), "incomplete") {
+		t.Errorf("clean run wrongly flagged incomplete: %s", text)
+	}
+	if !strings.Contains(text, "No suggestions") {
+		t.Errorf("expected the pass message for a complete clean run, got: %s", text)
+	}
+}
+
+// TestHandleVerifyStableOutputShape: prompt-only verify returns the documented
+// shape — findings, confidence{grade,score,corroborated}, scan_id — not raw
+// backend JSON.
+func TestHandleVerifyStableOutputShape(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{
+			"scan_id": "scan_prompt_123",
+			"scanned": true,
+			"verdict": "warn",
+			"deterministic_findings": [
+				{"rule_id": "go_sql_injection", "analyzers": ["builtin", "semgrep"],
+				 "severity": "high", "line": 12, "message": "SQL injection", "fix": "use params"}
+			],
+			"suggestions": [
+				{"id": "security:12:12", "role": "security", "severity": "high",
+				 "line_start": 12, "line_end": 12, "message": "Use parameters", "corroborated": true}
+			],
+			"reviewers": [{"name": "security", "role": "Principal Security Architect", "verdict": "warn", "findings": ["sql injection"]}],
+			"confidence": {"grade": "B", "confidence": 0.82, "reason": "one high finding"},
+			"final_output": "func safe() {}",
+			"summary": "Review completed in 120ms."
+		}`)
+	}))
+	defer backend.Close()
+
+	srv := NewServer(backend.URL, "va_test_key", "")
+	result, err := srv.handleVerify(context.Background(), newTestRequest("vigil_verify", map[string]interface{}{
+		"prompt":   "generate a query helper",
+		"language": "go",
+	}))
+	if err != nil {
+		t.Fatalf("handleVerify: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("prompt-only verify should succeed, got: %s", extractText(t, result))
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(extractText(t, result)), &parsed); err != nil {
+		t.Fatalf("verify output is not JSON: %v", err)
+	}
+	if parsed["scan_id"] != "scan_prompt_123" {
+		t.Errorf("expected scan_id in output, got %v", parsed["scan_id"])
+	}
+	for _, key := range []string{"status", "incomplete", "verdict", "degraded", "notice", "findings", "confidence", "reviewers", "code", "summary"} {
+		if _, ok := parsed[key]; !ok {
+			t.Errorf("stable output missing key %q", key)
+		}
+	}
+
+	findings, _ := parsed["findings"].([]interface{})
+	if len(findings) != 2 {
+		t.Fatalf("expected 2 findings (deterministic + llm), got %d: %v", len(findings), findings)
+	}
+	first, _ := findings[0].(map[string]interface{})
+	for _, key := range []string{"rule_id", "engine", "severity", "line", "message"} {
+		if _, ok := first[key]; !ok {
+			t.Errorf("finding missing %q: %v", key, first)
+		}
+	}
+	if first["rule_id"] != "go_sql_injection" || first["engine"] != "builtin" ||
+		first["severity"] != "high" || first["line"] != float64(12) || first["message"] != "SQL injection" {
+		t.Errorf("unexpected deterministic finding: %v", first)
+	}
+
+	confidence, _ := parsed["confidence"].(map[string]interface{})
+	if confidence["grade"] != "B" {
+		t.Errorf("expected grade B, got %v", confidence["grade"])
+	}
+	if confidence["score"] != 0.82 {
+		t.Errorf("expected score 0.82, got %v", confidence["score"])
+	}
+	if confidence["corroborated"] != float64(2) {
+		t.Errorf("expected 2 corroborated findings, got %v", confidence["corroborated"])
+	}
+
+	// Raw backend fields must not be dumped verbatim.
+	if _, ok := parsed["deterministic_findings"]; ok {
+		t.Error("raw deterministic_findings dumped in output")
+	}
+	if _, ok := parsed["final_output"]; ok {
+		t.Error("raw final_output dumped in output")
+	}
+}
+
+// TestDualEngineDoesNotSendLLMKey: /api/v1/deep-analyze ignores X-LLM-Key, so
+// the key must never leave this server for that route. The caller instead gets
+// a hint on the result.
+func TestDualEngineDoesNotSendLLMKey(t *testing.T) {
+	var receivedKey atomic.Value
+	receivedKey.Store("unset")
+	var receivedDesignKey atomic.Value
+	receivedDesignKey.Store("unset")
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedKey.Store(r.Header.Get("X-LLM-Key"))
+		receivedDesignKey.Store(r.Header.Get("X-LLM-Key"))
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"result": {"grade": "A", "score": 95, "findings": []}}`)
+	}))
+	defer backend.Close()
+
+	srv := NewServer(backend.URL, "va_test_key", "")
+	ctx := context.Background()
+
+	result, err := srv.handleDualEngine(ctx, newTestRequest("vigil_dual_engine", map[string]interface{}{
+		"code": "func main() {}", "api_key": "sk-user-llm-key",
+	}))
+	if err != nil {
+		t.Fatalf("handleDualEngine: %v", err)
+	}
+	if got := receivedKey.Load().(string); got != "" {
+		t.Errorf("X-LLM-Key must not be sent to deep-analyze, got %q", got)
+	}
+	text := extractText(t, result)
+	if !strings.Contains(text, "deterministic-only; provider key is used by vigil_verify") {
+		t.Errorf("expected deterministic-only hint, got: %s", text)
+	}
+	if strings.Contains(text, "sk-user-llm-key") {
+		t.Errorf("key material leaked into tool output: %s", text)
+	}
+
+	// JSON clients get the hint as a stable "note" field.
+	jsonRes, err := srv.handleDualEngine(ctx, newTestRequest("vigil_dual_engine", map[string]interface{}{
+		"code": "func main() {}", "api_key": "sk-user-llm-key", "format": "json",
+	}))
+	if err != nil {
+		t.Fatalf("handleDualEngine(json): %v", err)
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(extractText(t, jsonRes)), &parsed); err != nil {
+		t.Fatalf("json output is not JSON: %v", err)
+	}
+	if parsed["note"] != "deterministic-only; provider key is used by vigil_verify" {
+		t.Errorf("expected note field, got %v", parsed["note"])
+	}
+
+	// Alias analyze_design_security shares the deterministic-only route.
+	designRes, err := srv.handleAnalyzeDesignSecurity(ctx, newTestRequest("analyze_design_security", map[string]interface{}{
+		"design": "public bucket, no auth", "api_key": "sk-user-llm-key",
+	}))
+	if err != nil {
+		t.Fatalf("handleAnalyzeDesignSecurity: %v", err)
+	}
+	if got := receivedDesignKey.Load().(string); got != "" {
+		t.Errorf("X-LLM-Key must not be sent to deep-analyze (alias), got %q", got)
+	}
+	if !strings.Contains(extractText(t, designRes), "deterministic-only; provider key is used by vigil_verify") {
+		t.Errorf("alias missing deterministic-only hint: %s", extractText(t, designRes))
+	}
+
+	// No key supplied ⇒ no hint.
+	plainRes, err := srv.handleDualEngine(ctx, newTestRequest("vigil_dual_engine", map[string]interface{}{"code": "func main() {}"}))
+	if err != nil {
+		t.Fatalf("handleDualEngine(no key): %v", err)
+	}
+	if strings.Contains(extractText(t, plainRes), "deterministic-only") {
+		t.Errorf("hint must only appear when a key was supplied: %s", extractText(t, plainRes))
+	}
+}

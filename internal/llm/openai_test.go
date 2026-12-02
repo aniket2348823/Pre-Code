@@ -231,3 +231,50 @@ func TestOpenAI_Chat_StopReason(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "ok", resp.Content)
 }
+
+func TestNewOpenAIWithBaseURL(t *testing.T) {
+	var gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(openAIChatResponse("custom-content", 3, 2))
+	}))
+	defer ts.Close()
+
+	o := NewOpenAIWithBaseURL("custom-key", ts.URL+"/v1")
+	require.NotNil(t, o)
+	assert.Equal(t, "custom-key", o.apiKey)
+
+	resp, err := o.Chat(context.Background(), &ChatRequest{
+		Model:    "custom-model",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "custom-content", resp.Content)
+	assert.Equal(t, "/v1/chat/completions", gotPath, "Chat must reach the configured base URL")
+}
+
+func TestValidateCustomBaseURL(t *testing.T) {
+	tests := []struct {
+		url  string
+		want bool
+	}{
+		{"http://127.0.0.1:31415/v1", true},
+		{"http://localhost:31415/v1", true},
+		{"http://[::1]:31415/v1", true},
+		{"https://api.example.com/v1", true},
+		{"http://evil.example.com/v1", false},
+		{"http://192.168.1.10:31415/v1", false},
+		{"ftp://127.0.0.1/v1", false},
+		{"not-a-url", false},
+	}
+	for _, tt := range tests {
+		err := ValidateCustomBaseURL(tt.url)
+		if tt.want && err != nil {
+			t.Errorf("ValidateCustomBaseURL(%q) = %v, want valid", tt.url, err)
+		}
+		if !tt.want && err == nil {
+			t.Errorf("ValidateCustomBaseURL(%q) = nil, want rejection", tt.url)
+		}
+	}
+}

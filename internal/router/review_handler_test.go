@@ -89,7 +89,7 @@ func TestDefaultModelForProvider(t *testing.T) {
 	}{
 		{"openai", "gpt-4o-mini"},
 		{"anthropic", "claude-haiku-3.5"},
-		{"nvidia_nim", "meta/llama-3.1-8b-instruct"},
+		{"nvidia_nim", "nvidia/nemotron-3.5-lightning-30b-a3b"},
 		{"gemini", "gemini-2.0-flash"},
 		{"mistral", "mistral-small-latest"},
 		{"groq", "llama-3.1-8b-instant"},
@@ -125,7 +125,7 @@ func TestBuildBYOKRouter_UsesBackendDefaultForNVIDIA(t *testing.T) {
 	backend.RegisterProvider("nvidia_nim", llm.NewNVIDIANIM("nvapi-test-key"))
 	r := &Router{llmRouter: backend}
 
-	byok := r.buildBYOKRouter("nvapi-test-key")
+	byok := r.buildBYOKRouter("nvapi-test-key", "")
 	assert.Equal(t, "meta/llama-3.1-8b-instruct", byok.DefaultModel())
 
 	// Routing a pipeline-style task (Type=architecture + security tag, no
@@ -146,7 +146,7 @@ func TestBuildBYOKRouter_UsesBackendDefaultForNVIDIA(t *testing.T) {
 
 func TestBuildBYOKRouter_OpenAIKeyGetsOpenAIModel(t *testing.T) {
 	r := reviewTestRouter()
-	byok := r.buildBYOKRouter("sk-test-key")
+	byok := r.buildBYOKRouter("sk-test-key", "")
 	assert.Equal(t, "gpt-4o-mini", byok.DefaultModel())
 
 	decision, err := byok.Route(t.Context(), &llm.Task{

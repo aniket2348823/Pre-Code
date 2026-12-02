@@ -136,6 +136,11 @@ func TestExtractClientIPFromXFF(t *testing.T) {
 
 func TestExtractClientIPFromXRealIP(t *testing.T) {
 	f := NewFilter()
+	// X-Real-Ip is only meaningful from a proxy we trust — here 127.0.0.1 is
+	// the trusted peer, so the header's address is the client.
+	if err := f.AddTrustedProxy("127.0.0.1"); err != nil {
+		t.Fatalf("AddTrustedProxy: %v", err)
+	}
 	req := httptest.NewRequest("GET", "/", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("X-Real-Ip", "203.0.113.10")

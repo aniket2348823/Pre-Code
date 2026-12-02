@@ -4,14 +4,32 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/vigilagent/vigilagent/internal/auth"
 	"github.com/vigilagent/vigilagent/internal/config"
 	"github.com/vigilagent/vigilagent/internal/database"
 )
+
+// auditUserID normalises a principal for the uuid-typed audit_logs.user_id
+// column. Non-UUID principals are real: the opt-in "local-dev" key, service
+// accounts, and any future SSO subject. Inserting them raw failed the whole
+// row (SQLSTATE 22P02), so those events were silently missing from the trail.
+// The original string is returned as JSON detail instead of being dropped.
+func auditUserID(userID string) (dbUserID, principalDetail string) {
+	if userID == "" {
+		return "", ""
+	}
+	if _, err := uuid.Parse(userID); err == nil {
+		return userID, ""
+	}
+	return "", `{"principal":` + strconv.Quote(userID) + `}`
+}
 
 // AuditEvent represents a security-relevant event to be logged.
 type AuditEvent struct {
@@ -42,8 +60,26 @@ func NewAuditLogger(pool *database.Conn) *AuditLogger {
 
 // Log records an audit event asynchronously.
 func (a *AuditLogger) Log(ctx context.Context, event AuditEvent) {
+	if a == nil || a.pool == nil {
+		// No database configured: keep the event in the log rather than
+		// dropping it, and never panic a background goroutine.
+		slog.Warn("audit: no database configured, event not persisted",
+			"action", event.Action, "user_id", event.UserID)
+		return
+	}
 	go func() {
 		// #nosec context_leak: background context for long-running startup/worker/lifecycle code - no request context exists here
+		// The uuid column cannot hold a non-UUID principal (dev key, service
+		// account); keep the row and record the principal in details.
+		var principal string
+		event.UserID, principal = auditUserID(event.UserID)
+		if principal != "" {
+			if event.Details == "" {
+				event.Details = principal
+			} else {
+				event.Details += " " + principal
+			}
+		}
 		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
@@ -59,9 +95,18 @@ func (a *AuditLogger) Log(ctx context.Context, event AuditEvent) {
 }
 
 // AuditMiddleware logs all state-changing requests.
+//
+// It must be mounted AFTER authentication: the user ID comes from
+// auth.ClaimsFromContext, which the auth middleware populates. Mounted
+// globally (before auth) every row is written with an empty user_id, which is
+// what happened while this was part of the global hardening stack.
 func AuditMiddleware(logger AuditEventLogger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if logger == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
 			// Only audit state-changing methods
 			if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 				next.ServeHTTP(w, r)
@@ -135,10 +180,24 @@ type auditStatusRecorder struct {
 	statusCode int
 }
 
+// The embedded ResponseWriter is not enough: wrapping hides every optional
+// interface the handler type-asserts on. Without Flush, any SSE handler
+// behind the audit middleware answers 500 "streaming not supported".
+var (
+	_ http.Flusher                              = (*auditStatusRecorder)(nil)
+	_ interface{ Unwrap() http.ResponseWriter } = (*auditStatusRecorder)(nil)
+)
+
 func (r *auditStatusRecorder) WriteHeader(code int) {
 	r.statusCode = code
 	r.ResponseWriter.WriteHeader(code)
 }
+
+func (r *auditStatusRecorder) Flush() {
+	_ = http.NewResponseController(r.ResponseWriter).Flush()
+}
+
+func (r *auditStatusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // extractResource pulls the resource name from a URL path using strings.Split.
 func extractResource(path string) string {

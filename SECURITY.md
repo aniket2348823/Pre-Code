@@ -34,7 +34,7 @@ VigilAgent implements a **defense-in-depth** strategy. Every HTTP request passes
 1. **Zero Trust**: No request is trusted by default. All requests are authenticated and authorized.
 2. **Least Privilege**: API keys support scoped permissions. Users only access resources they own.
 3. **Fail Secure**: Authentication failures result in explicit rejection, never silent fallthrough.
-4. **Secrets Never in Plaintext**: API keys are stored as SHA-256 hashes. Passwords use bcrypt. Sensitive data uses AES-256-GCM.
+4. **Secrets Never in Plaintext**: API keys are stored as bcrypt(SHA-256(plaintext)); a peppered HMAC-SHA-256 digest is used only as an indexed lookup key, with bcrypt as the authoritative check. Passwords use bcrypt. Sensitive data uses AES-256-GCM.
 
 ---
 
@@ -50,7 +50,7 @@ VigilAgent uses JSON Web Tokens (`golang-jwt/v5`) for session authentication.
 |-----------------------|--------------------------------------------------|-------------|
 | `JWT_SECRET`          | HMAC-SHA256 signing secret                       | Required    |
 | `JWT_EXPIRATION`      | Token lifetime                                   | 24 hours    |
-| `JWT_AUDIENCE`        | Expected audience claim                          | `vigilagent`|
+| `JWT_AUDIENCE`        | Expected audience claim                          | `vigilagent-api`|
 | `JWT_BIND_TO_IP`      | Bind tokens to client IP address                 | `false`     |
 | `JWT_BIND_TO_USERAGENT` | Bind tokens to client User-Agent              | `false`     |
 
@@ -65,18 +65,19 @@ VigilAgent uses JSON Web Tokens (`golang-jwt/v5`) for session authentication.
 For programmatic access, VigilAgent supports API key authentication.
 
 **Implementation:**
-- Keys are generated with a configurable prefix (e.g., `vgl_sk_`)
+- Keys are generated with a configurable prefix (e.g., `va_`)
 - The raw key is returned **only once** at creation time
-- Keys are stored as **SHA-256 hashes** in the `api_keys` table
+- Keys are stored in the `api_keys` table as **bcrypt(SHA-256(plaintext))**; a peppered HMAC-SHA-256 digest in `key_lookup` is used only for indexed lookup, while bcrypt remains the authoritative verification
 - Keys support scoped permissions (`read`, `write`, `scan`, `admin`)
 - Key rotation creates a new key and invalidates the old one
+- **Residual risk (LOW):** the lookup pepper defaults to a known development value (`vigilagent-api-key-lookup`) unless `VIGILAGENT_AUTH_API_KEY_PEPPER` is set. Set a unique secret pepper in production. Because bcrypt remains authoritative, a known pepper only weakens offline correlation of the lookup digest — it does not by itself disclose a key.
 
 **Authentication Flow:**
 ```
-Client sends: X-API-Key: vgl_sk_abc123...
-Server computes: SHA-256(vgl_sk_abc123...)
-Server looks up: hash in api_keys table
-Server validates: scopes, expiration, active status
+Client sends: X-API-Key: va_abc123...
+Server computes: peppered HMAC-SHA-256 digest (lookup only)
+Server looks up: key_lookup digest in api_keys table
+Server validates: bcrypt(SHA-256(plaintext)), scopes, expiration, active status
 ```
 
 ### Password Security

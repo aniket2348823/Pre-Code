@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -41,6 +42,12 @@ type Endpoint struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// execer is the subset of *pgxpool.Pool used to record delivery outcomes. It
+// exists so tests can count inserted rows without a live database.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
 // DeliveryResult tracks webhook delivery success/failure.
 type DeliveryResult struct {
 	EndpointID string    `json:"endpoint_id"`
@@ -61,7 +68,10 @@ type Engine struct {
 	cache       []Endpoint
 	cacheExpiry time.Time
 	validator   *SSRFValidator
-	mu          sync.RWMutex
+	// recorder writes delivery outcomes. It is the pool in production and a
+	// fake in tests (nil means "use pool").
+	recorder execer
+	mu       sync.RWMutex
 	// slots bounds how many deliveries can be in flight at once. A single event
 	// fanned out to many endpoints must not spawn an unbounded number of
 	// goroutines (amplification vector when many endpoints are registered).
@@ -76,10 +86,15 @@ const maxConcurrentDeliveries = 64
 
 // NewEngine creates a DB-backed webhook engine.
 func NewEngine(pool *pgxpool.Pool) *Engine {
+	validator := NewSSRFValidator()
 	return &Engine{
 		pool: pool,
 		client: &http.Client{
 			Timeout: 10 * time.Second,
+			// The transport's guarded dialer re-checks the resolved IP at
+			// connect time, so a hostname that rebinds after ValidateEndpoint
+			// still cannot reach loopback/link-local/metadata addresses.
+			Transport: newSafeTransport(validator, nil),
 			// Block redirects so a webhook URL cannot bounce us to an internal
 			// address after SSRF validation (redirect targets are never re-checked).
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -87,9 +102,20 @@ func NewEngine(pool *pgxpool.Pool) *Engine {
 			},
 		},
 		maxRetry:  3,
-		validator: NewSSRFValidator(),
+		validator: validator,
 		slots:     make(chan struct{}, maxConcurrentDeliveries),
 	}
+}
+
+// recordExec returns the delivery recorder, defaulting to the pool.
+func (e *Engine) recordExec() execer {
+	if e.recorder != nil {
+		return e.recorder
+	}
+	if e.pool == nil {
+		return nil
+	}
+	return e.pool
 }
 
 // Register inserts a new webhook endpoint into the database.
@@ -323,12 +349,17 @@ func (e *Engine) deliver(ctx context.Context, ep *Endpoint, event Event, retryCo
 	if err != nil {
 		result.Error = err.Error()
 		result.Success = false
-		e.recordResult(ctx, result)
 
 		// Retry with exponential backoff, capped at maxRetry.
 		if retryCount < e.maxRetry {
+			e.recordResult(ctx, result)
 			e.scheduleRetry(ep, event, retryCount)
+			return
 		}
+		// Dead letter: retries exhausted, record the permanently failed delivery
+		// exactly once (recordDeadLetter writes the single row) and stop — must
+		// not fall through to recordResult, which would double-count the failure.
+		e.recordDeadLetter(ctx, ep, event, result)
 		return
 	}
 	defer resp.Body.Close()
@@ -343,13 +374,21 @@ func (e *Engine) deliver(ctx context.Context, ep *Endpoint, event Event, retryCo
 
 		if retryCount < e.maxRetry {
 			e.scheduleRetry(ep, event, retryCount)
+		} else {
+			// Dead letter: retries exhausted, record the permanently failed
+			// delivery exactly once and return before the shared recordResult
+			// call below (which would otherwise insert a second row).
+			e.recordDeadLetter(ctx, ep, event, result)
+			return
 		}
 	}
 
 	e.recordResult(ctx, result)
 	// Update last_triggered_at on the endpoint (best-effort; failure is not fatal).
-	if _, err := e.pool.Exec(ctx, `UPDATE webhook_endpoints SET last_triggered_at = NOW() WHERE id = $1`, ep.ID); err != nil {
-		slog.Warn("webhook: failed to update last_triggered_at", "error", err, "endpoint_id", ep.ID)
+	if exec := e.recordExec(); exec != nil {
+		if _, err := exec.Exec(ctx, `UPDATE webhook_endpoints SET last_triggered_at = NOW() WHERE id = $1`, ep.ID); err != nil {
+			slog.Warn("webhook: failed to update last_triggered_at", "error", err, "endpoint_id", ep.ID)
+		}
 	}
 }
 
@@ -390,7 +429,12 @@ func (e *Engine) recordResult(ctx context.Context, r DeliveryResult) {
 		INSERT INTO webhook_deliveries (endpoint_id, event_type, status_code, success, error, duration_ms)
 		VALUES ($1, $2, $3, $4, $5, $6)
 	`
-	_, err := e.pool.Exec(ctx, query,
+	exec := e.recordExec()
+	if exec == nil {
+		slog.Warn("webhook: no database handle, dropping delivery result", "endpoint_id", r.EndpointID)
+		return
+	}
+	_, err := exec.Exec(ctx, query,
 		r.EndpointID, r.EventType, r.StatusCode, r.Success, r.Error, r.DurationMs,
 	)
 	if err != nil {
@@ -455,4 +499,15 @@ func (e *Engine) Stats(ctx context.Context, userID string) (map[string]interface
 		"successful_24h":       success24h,
 		"failed_24h":           fail24h,
 	}, nil
+}
+
+// recordDeadLetter records a delivery that permanently failed after all retries.
+// Dead letters are stored in the webhook_deliveries table with a special error
+// prefix so they can be surfaced in the dashboard and alerts.
+func (e *Engine) recordDeadLetter(ctx context.Context, ep *Endpoint, event Event, result DeliveryResult) {
+	result.Error = "DEAD_LETTER: " + result.Error
+	result.Success = false
+	e.recordResult(ctx, result)
+	slog.Warn("webhook: delivery moved to dead letter queue after max retries",
+		"endpoint_id", ep.ID, "event_type", event.Type, "retries", e.maxRetry)
 }

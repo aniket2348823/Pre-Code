@@ -52,6 +52,10 @@ type Finding struct {
 	Fix         string   `json:"fix,omitempty"`
 	Confidence  float64  `json:"confidence"`
 	Fingerprint string   `json:"fingerprint"`
+	CWE         string   `json:"cwe,omitempty"`
+	OWASP       string   `json:"owasp,omitempty"`
+	RuleAliases []string `json:"rule_aliases,omitempty"`
+	ClusterID   string   `json:"cluster_id,omitempty"`
 }
 
 // Report is the engine's full output for one Input.

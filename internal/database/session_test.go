@@ -50,7 +50,7 @@ func TestConn_QueryRow_TxOverConnPriority(t *testing.T) {
 	}
 	ctx := WithTx(context.Background(), tx)
 	ctx = WithConn(ctx, nil)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	c.QueryRow(ctx, "SELECT 1")
 	if !txCalled {
 		t.Fatal("expected Tx.QueryRow to be called when both Tx and Conn are in context")
@@ -67,7 +67,7 @@ func TestConn_Query_TxOverConnPriority(t *testing.T) {
 	}
 	ctx := WithTx(context.Background(), tx)
 	ctx = WithConn(ctx, nil)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	_, err := c.Query(ctx, "SELECT 1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -87,7 +87,7 @@ func TestConn_Exec_TxOverConnPriority(t *testing.T) {
 	}
 	ctx := WithTx(context.Background(), tx)
 	ctx = WithConn(ctx, nil)
-	c := NewConn(nil)
+	c := NewConn(nil, nil)
 	_, err := c.Exec(ctx, "INSERT INTO test")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

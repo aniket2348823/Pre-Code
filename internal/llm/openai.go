@@ -26,6 +26,18 @@ func NewOpenAI(apiKey string) *OpenAIAdapter {
 	}
 }
 
+// NewOpenAIWithBaseURL returns the SAME OpenAIAdapter pointed at an
+// OpenAI-compatible endpoint (e.g. a local/free server at
+// http://127.0.0.1:31415/v1). No new adapter type is introduced.
+func NewOpenAIWithBaseURL(apiKey, baseURL string) *OpenAIAdapter {
+	cfg := openai.DefaultConfig(apiKey)
+	cfg.BaseURL = baseURL
+	return &OpenAIAdapter{
+		client: openai.NewClientWithConfig(cfg),
+		apiKey: apiKey,
+	}
+}
+
 func (o *OpenAIAdapter) Name() string { return "openai" }
 
 func (o *OpenAIAdapter) HealthCheck(ctx context.Context) error {

@@ -20,6 +20,15 @@ database:
   max_open_conns: 25
   max_idle_conns: 10
   max_lifetime: 5m
+  # Connection pooling (for Supabase pooler):
+  # Session pooler (port 5432): 20-50 connections recommended
+  # Transaction pooler (port 6543): NOT for migrations (no session state)
+  # VIGILAGENT_DATABASE_POOL_MAX_OPEN=25
+  # VIGILAGENT_DATABASE_POOL_MAX_IDLE=5
+  # VIGILAGENT_DATABASE_POOL_MAX_LIFETIME=5m
+  # VIGILAGENT_DATABASE_POOL_MAX_IDLE_TIME=3m
+  # Migration advisory lock timeout (default 60s):
+  # VIGILAGENT_MIGRATIONS_LOCK_TIMEOUT=60s
 
 redis:
   host: localhost

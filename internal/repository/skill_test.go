@@ -11,7 +11,7 @@ import (
 
 func TestNewSkillRepository(t *testing.T) {
 	t.Run("creates repo with pool", func(t *testing.T) {
-		conn := database.NewConn(nil)
+		conn := database.NewConn(nil, nil)
 		r := NewSkillRepository(conn)
 		require.NotNil(t, r)
 		assert.Equal(t, conn, r.pool)

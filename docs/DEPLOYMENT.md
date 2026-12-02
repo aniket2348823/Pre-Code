@@ -58,68 +58,103 @@ cp .env.example .env
 
 ### Step 2: Configure Required Variables
 
+Variable names are derived mechanically from the config keys in
+`internal/config/config.go`: prefix `VIGILAGENT_` plus the config path with
+`.` replaced by `_` (`server.env` → `VIGILAGENT_SERVER_ENV`,
+`auth.jwt_secret` → `VIGILAGENT_AUTH_JWT_SECRET`). Viper silently ignores
+anything that does not match a config key, so a typo fails without an error —
+it just falls back to the default.
+
 #### Server
 ```env
-VIGILAGENT_PORT=8080
-VIGILAGENT_ENV=production          # development | staging | production
-VIGILAGENT_BASE_URL=https://api.yourdomain.com
-VIGILAGENT_RATE_LIMIT_PER_MIN=300
+VIGILAGENT_SERVER_PORT=8080
+VIGILAGENT_SERVER_ENV=production          # development | staging | production
+VIGILAGENT_SERVER_BASE_URL=https://api.yourdomain.com
+VIGILAGENT_SERVER_RATE_LIMIT_PER_MIN=300
 ```
 
 #### Database (PostgreSQL + pgvector)
 ```env
-VIGILAGENT_DB_HOST=localhost
-VIGILAGENT_DB_PORT=5432
-VIGILAGENT_DB_USER=vigilagent
-VIGILAGENT_DB_PASS=your-secure-password
-VIGILAGENT_DB_NAME=vigilagent
-VIGILAGENT_DB_SSL_MODE=require      # disable | require | verify-full
-VIGILAGENT_DB_MAX_OPEN_CONNS=25
-VIGILAGENT_DB_MAX_IDLE_CONNS=10
-VIGILAGENT_DB_MAX_LIFETIME=5m
-VIGILAGENT_DB_SLOW_QUERY_THRESHOLD=200ms
-VIGILAGENT_DB_STATEMENT_TIMEOUT=30s
+VIGILAGENT_DATABASE_HOST=localhost
+VIGILAGENT_DATABASE_PORT=5432
+VIGILAGENT_DATABASE_USER=vigilagent
+VIGILAGENT_DATABASE_PASSWORD=your-secure-password
+VIGILAGENT_DATABASE_NAME=vigilagent
+VIGILAGENT_DATABASE_SSLMODE=require      # disable | require | verify-ca | verify-full
+VIGILAGENT_DATABASE_MAX_OPEN_CONNS=25
+VIGILAGENT_DATABASE_MAX_IDLE_CONNS=10
+VIGILAGENT_DATABASE_MAX_LIFETIME=5m
+VIGILAGENT_DATABASE_SLOW_QUERY_THRESHOLD=200ms
 ```
+
+> `VIGILAGENT_DATABASE_SSLMODE=disable` is rejected when
+> `VIGILAGENT_SERVER_ENV=production` (`Config.Validate`), so production startup
+> fails before the listener binds. Set `require` (or stricter).
 
 #### Redis
 ```env
-VIGILAGENT_REDIS_URL=redis://localhost:6379
+VIGILAGENT_REDIS_HOST=localhost
+VIGILAGENT_REDIS_PORT=6379
+VIGILAGENT_REDIS_PASSWORD=
+VIGILAGENT_REDIS_DB=0
 ```
 
 #### NATS JetStream
 ```env
 VIGILAGENT_NATS_URL=nats://localhost:4222
+VIGILAGENT_NATS_STREAM=vigilagent
 ```
+
+> The code reads a full NATS **URL** (`nats.url`). There is no
+> `VIGILAGENT_NATS_HOST` variable — setting one has no effect.
 
 #### Authentication
 ```env
-VIGILAGENT_JWT_SECRET=your-256-bit-secret-key   # MUST be changed in production
-VIGILAGENT_JWT_EXPIRATION=24h
-VIGILAGENT_JWT_AUDIENCE=vigilagent
-VIGILAGENT_JWT_BIND_TO_IP=true
-VIGILAGENT_JWT_BIND_TO_USERAGENT=true
-VIGILAGENT_API_KEY_PREFIX=vgl_sk_
+VIGILAGENT_AUTH_JWT_SECRET=your-256-bit-secret-key   # MUST be changed in production, >= 32 chars
+VIGILAGENT_AUTH_JWT_EXPIRATION=24h
+VIGILAGENT_AUTH_JWT_AUDIENCE=vigilagent-api
+VIGILAGENT_AUTH_JWT_BIND_TO_IP=true
+VIGILAGENT_AUTH_JWT_BIND_TO_USER_AGENT=true
+VIGILAGENT_AUTH_API_KEY_PREFIX=vgl_sk_
 ```
 
 #### LLM Provider API Keys
+At least one provider key is required when `VIGILAGENT_SERVER_ENV=production`.
 ```env
-VIGILAGENT_OPENAI_API_KEY=sk-...
-VIGILAGENT_ANTHROPIC_API_KEY=sk-ant-...
-VIGILAGENT_GEMINI_API_KEY=AIza...
-VIGILAGENT_OPENROUTER_API_KEY=sk-or-...
-VIGILAGENT_MISTRAL_API_KEY=...
-VIGILAGENT_GROQ_API_KEY=gsk_...
-VIGILAGENT_NVIDIA_NIM_API_KEY=...
-VIGILAGENT_COHERE_API_KEY=...
-VIGILAGENT_DEFAULT_MODEL=gpt-4o
-VIGILAGENT_BUDGET_PER_TASK=1.00
-VIGILAGENT_MAX_TOKENS=4096
+VIGILAGENT_LLM_OPENAI_KEY=sk-...
+VIGILAGENT_LLM_ANTHROPIC_KEY=sk-ant-...
+VIGILAGENT_LLM_GEMINI_KEY=AIza...
+VIGILAGENT_LLM_OPENROUTER_KEY=sk-or-...
+VIGILAGENT_LLM_MISTRAL_KEY=...
+VIGILAGENT_LLM_GROQ_KEY=gsk_...
+VIGILAGENT_LLM_NVIDIA_NIM_KEY=nvapi-...
+VIGILAGENT_LLM_COHERE_KEY=...
+VIGILAGENT_LLM_DEFAULT_MODEL=gpt-4o
+VIGILAGENT_LLM_BUDGET_PER_TASK=1.00
+VIGILAGENT_LLM_MAX_TOKENS=4096
+```
+
+#### CORS
+```env
+# Comma-separated. "*" is rejected in production.
+VIGILAGENT_CORS_ALLOWED_ORIGINS=https://app.yourdomain.com
 ```
 
 #### Logging
 ```env
 VIGILAGENT_LOG_LEVEL=info           # debug | info | warn | error
 VIGILAGENT_LOG_FORMAT=json          # json | text
+```
+
+#### Migrations
+```env
+# Apply pending migrations inside the API process at startup.
+# true for local development; false in production (use cmd/migrate instead).
+VIGILAGENT_RUN_MIGRATIONS=true
+# Directory with NNNNNN_description.up.sql files (default: ./migrations)
+MIGRATIONS_DIR=migrations
+# How long to wait for the migration advisory lock before failing (default 60s)
+MIGRATIONS_LOCK_TIMEOUT=60s
 ```
 
 ### YAML Configuration
@@ -188,8 +223,12 @@ make docker-build
 ```
 
 This executes a multi-stage Docker build:
-1. **Builder stage** (`golang:1.26-alpine`): Compiles a static Go binary with CGO disabled and debug symbols stripped
-2. **Production stage** (`alpine:3.21`): Minimal image with `ca-certificates` and `tzdata`, running as `nobody`
+1. **Builder stage** (`golang:1.26-alpine`): Compiles static Go binaries (`vigil-api`, `healthcheck`, `vigil-migrate`) with CGO disabled and debug symbols stripped
+2. **Production stage** (`alpine:3.23`): Minimal image with `ca-certificates` and `tzdata`, the three binaries above, `/app/migrations`, running as `nobody`
+
+The image ships a `HEALTHCHECK` that runs `/app/healthcheck` (TCP dial to
+`127.0.0.1:8080`, override with `HEALTHCHECK_ADDR`) and `vigil-migrate`, which
+is the production migration path (`vigil-migrate up`).
 
 ### Run the Container
 
@@ -229,7 +268,9 @@ services:
       nats:
         condition: service_started
     healthcheck:
-      test: ["CMD", "/app/healthcheck", "localhost:8080"]
+      # /app/healthcheck takes no arguments; it dials 127.0.0.1:8080 by default
+      # (override with the HEALTHCHECK_ADDR env var).
+      test: ["CMD", "/app/healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -239,7 +280,7 @@ services:
     environment:
       POSTGRES_DB: vigilagent
       POSTGRES_USER: vigilagent
-      POSTGRES_PASSWORD: ${VIGILAGENT_DB_PASS}
+      POSTGRES_PASSWORD: ${VIGILAGENT_DATABASE_PASSWORD}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -272,12 +313,29 @@ Raw Kubernetes manifests are provided in the `k8s/` directory.
 
 ### Apply Manifests
 
+Order matters: the Secret and ConfigMap must exist before the Deployment
+schedules pods (a missing `secretKeyRef` parks pods in
+`CreateContainerConfigError`).
+
 ```bash
-# Create namespace
 kubectl create namespace vigilagent
 
-# Apply configuration
-kubectl apply -f k8s/ -n vigilagent
+# 1. Secret — must contain the keys the Deployment references:
+#    db-host, db-password, jwt-secret, openai-key
+#    (optional: db-user, db-name, redis-host, redis-password)
+kubectl -n vigilagent create secret generic vigilagent-secrets \
+  --from-literal=db-host=postgres.example.internal \
+  --from-literal=db-user=vigilagent \
+  --from-literal=db-password='...' \
+  --from-literal=db-name=vigilagent \
+  --from-literal=redis-host=redis.example.internal \
+  --from-literal=redis-password='...' \
+  --from-literal=jwt-secret="$(openssl rand -base64 48)" \
+  --from-literal=openai-key=sk-...
+
+# 2. Config + workload
+kubectl apply -f k8s/configmap.yaml
+kubectl apply -f k8s/
 ```
 
 ### Key Manifests
@@ -286,29 +344,71 @@ kubectl apply -f k8s/ -n vigilagent
 |-------------------------|-----------------------------------------|
 | `deployment.yaml`       | API server deployment with replicas     |
 | `service.yaml`          | ClusterIP/LoadBalancer service          |
-| `configmap.yaml`        | Non-sensitive configuration             |
+| `configmap.yaml`        | Non-sensitive configuration (wired in via `envFrom`) |
 | `ingress.yaml`          | Ingress rules for external access       |
 | `hpa.yaml`              | Horizontal Pod Autoscaler               |
 
+### How configuration reaches the container
+
+`k8s/configmap.yaml` is loaded with `envFrom.configMapRef`, `k8s/deployment.yaml`
+adds the secrets with `secretKeyRef`, and a small number of boot-critical
+non-secrets (server env, `sslmode`, CORS origins, NATS URL, `RUN_MIGRATIONS`)
+are set directly in the Deployment. Plain `env` entries win over `envFrom`, so
+editing the ConfigMap cannot silently reintroduce a default that production
+validation rejects (`sslmode=disable`, `cors "*"`).
+
+Every key in the ConfigMap must be the env form of a real Viper key, otherwise
+Viper ignores it. Notably:
+
+| Correct key                                  | Common mistake (ignored)              |
+|----------------------------------------------|---------------------------------------|
+| `VIGILAGENT_SERVER_ENV`                      | `VIGILAGENT_ENV`                      |
+| `VIGILAGENT_SERVER_RATE_LIMIT_PER_MIN`       | `VIGILAGENT_RATE_LIMIT_PER_MINUTE`    |
+| `VIGILAGENT_AUTH_JWT_SECRET`                 | `VIGILAGENT_JWT_SECRET`               |
+| `VIGILAGENT_DATABASE_SSLMODE`                | `VIGILAGENT_DB_SSL_MODE`              |
+| `VIGILAGENT_NATS_URL`                        | `VIGILAGENT_NATS_HOST`                |
+| `VIGILAGENT_LLM_OPENAI_KEY`                  | `VIGILAGENT_OPENAI_API_KEY`           |
+| `VIGILAGENT_CORS_ALLOWED_ORIGINS`            | `CORS_ORIGINS`                        |
+
+### Image tag
+
+The Deployment pins `image: vigilagent/api:1.0.0` with
+`imagePullPolicy: IfNotPresent`. Bump the tag for each release; do not use
+`latest` — with `Always` every restart silently pulls whatever is published,
+which makes rollbacks non-reproducible.
+
 ### Health Probes
 
-The deployment configures liveness and readiness probes:
+The Deployment configures three probes. The **startup** probe absorbs slow
+boots (dependency retry backoff, and migrations if
+`VIGILAGENT_RUN_MIGRATIONS=true`); liveness only starts counting once it
+succeeds, so a slow start is not restarted mid-boot.
 
 ```yaml
+startupProbe:            # 60 * 5s = 5 minutes to become live
+  httpGet:
+    path: /api/v1/health
+    port: http
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 60
+
 livenessProbe:
   httpGet:
     path: /api/v1/health
-    port: 8080
-  initialDelaySeconds: 10
+    port: http
+  initialDelaySeconds: 60
   periodSeconds: 30
-  failureThreshold: 3
+  timeoutSeconds: 5
+  failureThreshold: 5
 
 readinessProbe:
   httpGet:
     path: /api/v1/ready
-    port: 8080
-  initialDelaySeconds: 5
+    port: http
+  initialDelaySeconds: 10
   periodSeconds: 10
+  timeoutSeconds: 3
   failureThreshold: 3
 ```
 
@@ -316,7 +416,59 @@ readinessProbe:
 
 ## Database Migrations
 
-### Run Migrations
+### Production: migrate before the rollout
+
+`database.Migrate` takes a PostgreSQL advisory lock so two processes cannot
+apply the same migration concurrently. Only one process should run it.
+
+1. Migrations are **not** applied by the API pods: `k8s/deployment.yaml` sets
+   `VIGILAGENT_RUN_MIGRATIONS=false`.
+2. Run the migration binary once per release, as a Job, using the same image
+   and environment as the Deployment:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vigilagent-migrate
+  namespace: vigilagent
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: migrate
+        image: vigilagent/api:1.0.0
+        imagePullPolicy: IfNotPresent
+        command: ["/app/vigil-migrate", "up"]
+        envFrom:
+        - configMapRef:
+            name: vigilagent-config
+        env:
+        - name: VIGILAGENT_DATABASE_SSLMODE
+          value: "require"
+        - name: VIGILAGENT_DATABASE_HOST
+          valueFrom:
+            secretKeyRef: {name: vigilagent-secrets, key: db-host}
+        - name: VIGILAGENT_DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef: {name: vigilagent-secrets, key: db-password}
+```
+
+```bash
+kubectl -n vigilagent delete job vigilagent-migrate --ignore-not-found
+kubectl apply -f k8s/migrate-job.yaml     # or the snippet above
+kubectl -n vigilagent wait --for=condition=complete job/vigilagent-migrate --timeout=600s
+kubectl -n vigilagent rollout status deployment/vigilagent-api
+```
+
+If a second process starts while the lock is held it polls
+`pg_try_advisory_lock` for `MIGRATIONS_LOCK_TIMEOUT` (default `60s`) and then
+fails with `timed out ... waiting for migration advisory lock` instead of
+blocking forever.
+
+### Run Migrations manually
 
 ```bash
 # Using Make
@@ -330,7 +482,35 @@ go run ./cmd/migrate version
 
 # Check migration status
 go run ./cmd/migrate status
+
+# Read-only schema check (tables, pgvector, RLS, app_auth); exits non-zero on failure
+go run ./cmd/migrate check
+
+# Revert the newest migration, or every applied migration (DESTRUCTIVE)
+go run ./cmd/migrate down
+go run ./cmd/migrate down-all
 ```
+
+`down` and `down-all` delete each reverted version from `schema_migrations` in
+the same transaction as the down SQL, so a later `up` re-applies it instead of
+silently skipping and leaving an empty schema.
+
+Live verification helpers:
+
+```powershell
+# Disposable Postgres+pgvector: up -> check -> down-all -> up (safe)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_db.ps1
+
+# Live Supabase: up + read-only check only (no down unless -AllowDestructiveDown)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_supabase.ps1
+```
+
+### Local development
+
+Inline migration at API startup is the default
+(`VIGILAGENT_RUN_MIGRATIONS=true` when unset), so `go run ./cmd/api` bootstraps
+a fresh development database. Set `VIGILAGENT_RUN_MIGRATIONS=false` to require
+an explicit `make migrate` step.
 
 ### Migration Files
 
@@ -438,12 +618,16 @@ make extension-publish
 
 ### Container Health Check
 
-The `cmd/healthcheck` binary performs a lightweight TCP dial:
+The `cmd/healthcheck` binary performs a lightweight TCP dial. It reads
+`HEALTHCHECK_ADDR` (default `127.0.0.1:8080`) and takes no CLI arguments:
 
 ```dockerfile
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD ["/app/healthcheck", "localhost:8080"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["/app/healthcheck"]
 ```
+
+The production image builds and copies that binary (see `Dockerfile`), so the
+statement above is true for the shipped image — no extra tooling is installed.
 
 ### Prometheus Integration
 
@@ -474,23 +658,23 @@ scrape_configs:
 ## Production Checklist
 
 ### Security
-- [ ] Change `JWT_SECRET` from default value
-- [ ] Enable `JWT_BIND_TO_IP=true`
-- [ ] Enable `JWT_BIND_TO_USERAGENT=true`
-- [ ] Set `DB_SSL_MODE=require` or `verify-full`
+- [ ] Change `VIGILAGENT_AUTH_JWT_SECRET` from default value (>= 32 chars)
+- [ ] Enable `VIGILAGENT_AUTH_JWT_BIND_TO_IP=true`
+- [ ] Enable `VIGILAGENT_AUTH_JWT_BIND_TO_USER_AGENT=true`
+- [ ] Set `VIGILAGENT_DATABASE_SSLMODE=require` or `verify-full`
 - [ ] Configure IP allowlisting for admin endpoints
-- [ ] Enable CORS with production-specific origins only
-- [ ] Rotate all LLM API keys from development keys
+- [ ] Set `VIGILAGENT_CORS_ALLOWED_ORIGINS` to production origins only (`*` is rejected)
+- [ ] Rotate all LLM keys from development keys
 
 ### Performance
-- [ ] Set `DB_MAX_OPEN_CONNS` based on expected load (recommended: 25-50)
-- [ ] Configure `RATE_LIMIT_PER_MIN` per tier
+- [ ] Set `VIGILAGENT_DATABASE_MAX_OPEN_CONNS` based on expected load (recommended: 25-50)
+- [ ] Configure `VIGILAGENT_SERVER_RATE_LIMIT_PER_MIN` per tier
 - [ ] Enable response compression (Gzip/Brotli)
-- [ ] Set appropriate `READ_TIMEOUT`, `WRITE_TIMEOUT`, `IDLE_TIMEOUT`
+- [ ] Set appropriate `VIGILAGENT_SERVER_READ_TIMEOUT`, `_WRITE_TIMEOUT`, `_IDLE_TIMEOUT`
 
 ### Observability
 - [ ] Configure Prometheus scraping on `/api/v1/metrics`
-- [ ] Set `LOG_FORMAT=json` for structured log aggregation
+- [ ] Set `VIGILAGENT_LOG_FORMAT=json` for structured log aggregation
 - [ ] Configure OpenTelemetry exporter for distributed tracing
 - [ ] Set up alerting on key metrics
 
@@ -498,12 +682,14 @@ scrape_configs:
 - [ ] Run PostgreSQL with pgvector extension enabled
 - [ ] Enable NATS JetStream for persistent message delivery
 - [ ] Configure Redis with password and TLS in production
-- [ ] Enable Docker HEALTHCHECK or Kubernetes probes
+- [ ] Enable Docker HEALTHCHECK or Kubernetes probes (startup + liveness + readiness)
 - [ ] Set up database backup and recovery procedures
 
 ### Deployment
 - [ ] Use multi-stage Docker build (production target)
 - [ ] Run container as non-root (`nobody`)
+- [ ] Pin the image tag (no `latest`) and use `imagePullPolicy: IfNotPresent`
+- [ ] Set `VIGILAGENT_RUN_MIGRATIONS=false` and apply migrations with the `vigil-migrate` Job
 - [ ] Set resource limits (CPU/memory) in Kubernetes
 - [ ] Configure Horizontal Pod Autoscaler
 - [ ] Test rollback procedures
@@ -519,8 +705,12 @@ scrape_configs:
 | `connection refused` on DB       | PostgreSQL not running          | `docker compose up -d postgres`       |
 | `pgvector extension not found`   | pgvector not installed          | Use `pgvector/pgvector:pg16` image    |
 | `NATS connection failed`         | NATS not running                | `docker compose up -d nats`           |
-| `JWT_SECRET not set`             | Missing env variable            | Set in `.env` file                    |
-| `port already in use`            | Another process on 8080         | Change `PORT` or kill the process     |
+| `auth.jwt_secret is required`    | Missing `VIGILAGENT_AUTH_JWT_SECRET` | Set it in `.env` or the Secret   |
+| `database.sslmode must not be 'disable' in production` | `VIGILAGENT_DATABASE_SSLMODE` unset (default `disable`) | Set `VIGILAGENT_DATABASE_SSLMODE=require` |
+| `cors.allowed_origins must not contain wildcard '*'` | `VIGILAGENT_CORS_ALLOWED_ORIGINS` unset (default `*`) | Set explicit origins |
+| `port already in use`            | Another process on 8080         | Change `VIGILAGENT_SERVER_PORT` or kill the process |
+| Pods stuck in `CreateContainerConfigError` | Missing Secret key referenced by `secretKeyRef` | Create `vigilagent-secrets` with `db-host`, `db-password`, `jwt-secret`, `openai-key` |
+| `timed out ... waiting for migration advisory lock` | Another process is migrating | Wait for it, or raise `MIGRATIONS_LOCK_TIMEOUT` |
 
 ### Migration Failures
 
@@ -535,12 +725,19 @@ go run ./cmd/migrate status
 go run ./cmd/migrate up
 ```
 
+If `up` reports a timeout waiting for the advisory lock, another instance is
+still migrating. Inspect holders with:
+
+```sql
+SELECT pid, locktype, objid, granted FROM pg_locks WHERE locktype = 'advisory';
+```
+
 ### Connection Pool Exhaustion
 
 If you see `too many connections` errors:
-1. Increase `DB_MAX_OPEN_CONNS`
-2. Decrease `DB_MAX_LIFETIME` to recycle connections faster
-3. Check for connection leaks using `DB_SLOW_QUERY_THRESHOLD` logging
+1. Increase `VIGILAGENT_DATABASE_MAX_OPEN_CONNS`
+2. Decrease `VIGILAGENT_DATABASE_MAX_LIFETIME` to recycle connections faster
+3. Check for connection leaks using `VIGILAGENT_DATABASE_SLOW_QUERY_THRESHOLD` logging
 
 ## Branch Protection — Block Merges on Failed Security CI
 

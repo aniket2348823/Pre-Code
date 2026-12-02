@@ -43,6 +43,7 @@ func main() {
 		configCmd(),
 		versionCmd(),
 		scanCmd(),
+		taskCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {

@@ -12,7 +12,7 @@ import (
 
 func TestNewAPIKeyRepository(t *testing.T) {
 	t.Run("creates repo with pool", func(t *testing.T) {
-		conn := database.NewConn(nil)
+		conn := database.NewConn(nil, nil)
 		r := NewAPIKeyRepository(conn)
 		require.NotNil(t, r)
 		assert.Equal(t, conn, r.pool)

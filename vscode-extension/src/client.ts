@@ -176,6 +176,16 @@ export class VigilAgentClient {
         return config.get<string>('llmModel', 'kimi-k2.6');
     }
 
+    // Base URL for the "custom" OpenAI-compatible provider. The wizard stores
+    // it in workspace config (not SecretStorage — it is not a credential), and
+    // the backend needs it to route generation to the user's endpoint.
+    private async getCustomBaseUrl(): Promise<string | undefined> {
+        const config = vscode.workspace.getConfiguration('vigilagent');
+        const value = config.get<string>('customBaseUrl', '');
+        const trimmed = value?.trim();
+        return trimmed || undefined;
+    }
+
     private async request<T>(path: string, body: Record<string, unknown>): Promise<T> {
         // After a 401 heal, every subsequent call uses the local development
         // key directly (the stored secret is known-bad) — mirroring the MCP
@@ -205,6 +215,10 @@ export class VigilAgentClient {
         }
         if (model) {
             headers['X-LLM-Model'] = model;
+        }
+        const customBaseUrl = await this.getCustomBaseUrl();
+        if (customBaseUrl) {
+            headers['X-LLM-Base-URL'] = customBaseUrl;
         }
 
         const response = await fetch(url, {
@@ -298,10 +312,20 @@ export class VigilAgentClient {
     async dualEngine(code: string, language: string): Promise<DualEngineResult> {
         // Deep-analyze is a protected route (auth required) and the router mounts
         // all v1 routes under /api/v1 — calling /v1/deep-analyze would 404.
-        return this.request<DualEngineResult>('/api/v1/deep-analyze', {
+        const result = await this.request<DualEngineResult>('/api/v1/deep-analyze', {
             code,
             language,
         });
+        // That Go handler never reads X-LLM-Key, so BYOK cannot apply here. If
+        // its LLM engine failed, say so instead of showing a silent one-engine
+        // scan as if the user's key had been used.
+        const llmError = result.engine_stats?.llm?.error;
+        if (llmError) {
+            void vscode.window.showWarningMessage(
+                `VigilAgent: LLM engine unavailable (${llmError}). These results are deterministic-only — your stored LLM key is not used by deep-analyze.`
+            );
+        }
+        return result;
     }
 
     async process(
@@ -316,6 +340,39 @@ export class VigilAgentClient {
             language,
             task_type: taskType,
         });
+    }
+
+    /**
+     * Records whether a suggestion was accepted or rejected, feeding back into
+     * the skill engine for continuous learning.
+     */
+    async recordSkillOutcome(suggestion: Suggestion, outcome: 'accepted' | 'rejected'): Promise<void> {
+        try {
+            // This call carries the Bearer key just like request()/healthCheck().
+            // Never send it to a remote plaintext HTTP backend.
+            assertSecureBackendUrl(this.backendUrl);
+            const apiKey = await this.getApiKey();
+            const url = `${this.backendUrl}/api/v1/skills/extract`;
+            await fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${apiKey}`,
+                },
+                body: JSON.stringify({
+                    finding: {
+                        severity: suggestion.severity,
+                        message: suggestion.message,
+                        line: suggestion.line_start,
+                        fix: suggestion.replacement || '',
+                    },
+                    outcome,
+                    skill_id: suggestion.id,
+                }),
+            });
+        } catch {
+            // Best effort — don't block the UI on skill learning failures
+        }
     }
 
     async healthCheck(): Promise<boolean> {
@@ -343,11 +400,29 @@ export class VigilAgentClient {
 
     // ── Secure AI Gateway methods (Plan-1 controlled generation) ────────────
 
+    // Auth/provider headers every gateway route requires — the proxy rejects an
+    // unauthenticated /v1/models with 401, which emptied the chat model picker.
+    private async gatewayAuthHeaders(): Promise<Record<string, string>> {
+        const apiKey = await this.getApiKey();
+        const llmKey = await this.getLLMKey();
+        const provider = await this.getSelectedProvider();
+        const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+            'X-API-Key': apiKey,
+        };
+        if (llmKey) { headers['X-LLM-Key'] = llmKey; }
+        if (provider) { headers['X-LLM-Provider'] = provider; }
+        const customBaseUrl = await this.getCustomBaseUrl();
+        if (customBaseUrl) { headers['X-LLM-Base-URL'] = customBaseUrl; }
+        return headers;
+    }
+
     // listGatewayModels fetches the gateway's model catalog (GET /v1/models).
     async listGatewayModels(gatewayUrl: string): Promise<GatewayModel[]> {
         assertSecureBackendUrl(gatewayUrl);
         try {
             const response = await fetch(`${gatewayUrl.replace(/\/$/, '')}/v1/models`, {
+                headers: await this.gatewayAuthHeaders(),
                 signal: AbortSignal.timeout(10000),
             });
             if (!response.ok) {
@@ -373,36 +448,36 @@ export class VigilAgentClient {
         gatewayUrl: string,
         messages: Array<{ role: string; content: string }>,
         model: string,
-        onDelta?: (text: string) => void
+        onDelta?: (text: string) => void,
+        // Caller cancellation (e.g. a VS Code CancellationToken bridged to an
+        // AbortSignal) must stop the in-flight request, not merely hide chunks.
+        signal?: AbortSignal
     ): Promise<GatewayChatResult> {
-        const apiKey = await this.getApiKey();
-        const llmKey = await this.getLLMKey();
-        const provider = await this.getSelectedProvider();
         assertSecureBackendUrl(gatewayUrl);
 
         const headers: Record<string, string> = {
-            'Content-Type': 'application/json',
-            'X-API-Key': apiKey,
+            ...await this.gatewayAuthHeaders(),
             'X-VigilAgent-Mode': 'balanced',
         };
-        if (llmKey) {
-            headers['X-LLM-Key'] = llmKey;
-        }
-        if (provider) {
-            headers['X-LLM-Provider'] = provider;
-        }
+
+        // Keep the 120s safety timeout alongside caller cancellation.
+        const requestSignal = signal
+            ? AbortSignal.any([signal, AbortSignal.timeout(120000)])
+            : AbortSignal.timeout(120000);
 
         const response = await fetch(`${gatewayUrl.replace(/\/$/, '')}/v1/responses`, {
             method: 'POST',
             headers,
             body: JSON.stringify({ model, stream: true, input: messages }),
-            signal: AbortSignal.timeout(120000),
+            signal: requestSignal,
         });
 
         // Headers are available before the SSE body streams.
         const scanId = response.headers.get('X-VigilAgent-Scan-ID') || undefined;
         const provenance = response.headers.get('X-VigilAgent-Provenance') || undefined;
         const designGate = response.headers.get('X-VigilAgent-Design-Gate') || undefined;
+        const verdictHdr = response.headers.get('X-VigilAgent-Verdict') || undefined;
+        const gradeHdr = response.headers.get('X-VigilAgent-Grade') || undefined;
 
         if (!response.ok || !response.body) {
             const text = await response.text();
@@ -414,6 +489,8 @@ export class VigilAgentClient {
         let buffer = '';
         let text = '';
         let failure: string | undefined;
+        // Advisory dual-engine verdict the backend sends with response.completed.
+        let analysis: GatewayChatResult['vigilagent'];
 
         const handleLine = (line: string): void => {
             if (!line.startsWith('data: ')) {
@@ -432,10 +509,19 @@ export class VigilAgentClient {
                         onDelta(chunk);
                     }
                 } else if (evt.type === 'response.completed') {
-                    const resp = evt.response as { output?: Array<{ content?: Array<{ text?: string }> }> };
+                    const resp = evt.response as {
+                        output?: Array<{ content?: Array<{ text?: string }> }>;
+                        vigilagent?: GatewayChatResult['vigilagent'];
+                    };
                     const out = resp.output?.[0]?.content?.[0]?.text;
                     if (typeof out === 'string' && out.length > 0) {
                         text = out; // authoritative full text
+                    }
+                    // Grade/score/findings count — top level of the event (the
+                    // backend also mirrors it under response in older builds).
+                    const va = (evt.vigilagent || resp.vigilagent) as GatewayChatResult['vigilagent'] | undefined;
+                    if (va) {
+                        analysis = va;
                     }
                 } else if (evt.type === 'response.failed') {
                     const resp = evt.response as { error?: { message?: string; decision?: string } };
@@ -467,7 +553,17 @@ export class VigilAgentClient {
             throw new Error(`VigilAgent blocked the response: ${failure}`);
         }
 
-        return { text, model, scanId, provenance, designGate };
+        // Streamed responses carry the verdict in the event; the JSON path
+        // mirrors it in headers — surface whichever the backend sent.
+        return {
+            text, model, scanId, provenance, designGate,
+            vigilagent: analysis ?? (verdictHdr || gradeHdr ? {
+                verdict: verdictHdr,
+                grade: gradeHdr,
+                score: Number(response.headers.get('X-VigilAgent-Score')) || undefined,
+                findings_count: Number(response.headers.get('X-VigilAgent-Findings')) || undefined,
+            } : undefined),
+        };
     }
 }
 
@@ -487,6 +583,17 @@ export interface GatewayChatResult {
     scanId?: string;
     provenance?: string; // verified | unverified | bypassed
     designGate?: string; // passed | constrained
+    // Advisory dual-engine verdict (grade/score/findings) from the gateway.
+    vigilagent?: {
+        verdict?: string;   // pass | warn | block
+        grade?: string;     // A-F
+        score?: number;     // 0-100
+        findings_count?: number;
+        corroborated?: number;
+        policy?: string;
+        scan_id?: string;
+        scanners_unavailable?: boolean;
+    };
 }
 
 // Shared LLM-key resolver used by both the REST client (VigilAgentClient) and
@@ -512,7 +619,7 @@ export async function readStoredLLMKey(
     }
     // Fallback: try each provider ID in order (must match the IDs the
     // configure wizard stores under, e.g. 'nvidia_nim', not 'NVIDIA NIM').
-    const providerIds = ['nvidia_nim', 'openai', 'anthropic', 'gemini', 'mistral', 'groq', 'cohere', 'openrouter'];
+    const providerIds = ['nvidia_nim', 'openai', 'anthropic', 'gemini', 'mistral', 'groq', 'cohere', 'openrouter', 'custom'];
     for (const p of providerIds) {
         const key = await context.secrets.get(`vigilagent.llmKey.${p}`);
         if (key) { return key; }
@@ -536,6 +643,30 @@ export function isLocalhostUrl(url: string): boolean {
     } catch {
         return false;
     }
+}
+
+// validateCustomBaseUrl is the wizard's InputBox validator for the custom
+// OpenAI-compatible endpoint. Pure function so it can be unit-tested without
+// VS Code. Mirrors assertSecureBackendUrl: https is allowed for any host,
+// plain http only for localhost (e.g. a local freellmapi server).
+export function validateCustomBaseUrl(value: string): string | undefined {
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return 'Base URL is required for the custom provider';
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return 'Enter a valid URL, e.g. http://127.0.0.1:31415/v1';
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return 'Base URL must use http or https';
+    }
+    if (parsed.protocol === 'http:' && !isLocalhostUrl(trimmed)) {
+        return 'Plain HTTP is only allowed for localhost — use https:// for remote endpoints';
+    }
+    return undefined;
 }
 
 // isAuthRejection reports whether an error/body text looks like a backend auth

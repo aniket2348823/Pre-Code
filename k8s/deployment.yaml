@@ -34,8 +34,11 @@ spec:
         fsGroup: 1000
       containers:
       - name: api
-        image: vigilagent/api:latest
-        imagePullPolicy: Always
+        # Pin an explicit release tag. `latest` + `imagePullPolicy: Always` makes
+        # every pod restart pull whatever happens to be published, so a rollback
+        # is not reproducible. Bump this tag per release.
+        image: vigilagent/api:1.0.0
+        imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
           runAsNonRoot: true
@@ -50,28 +53,46 @@ spec:
         - containerPort: 9090
           name: metrics
           protocol: TCP
+        # Non-secret configuration. Every key here is a real Viper binding:
+        # prefix VIGILAGENT_ + the config path with "." replaced by "_".
+        envFrom:
+        - configMapRef:
+            name: vigilagent-config
         env:
-        - name: VIGILAGENT_SERVER_PORT
-          value: "8080"
-        - name: VIGILAGENT_SERVER_ENV
-          value: "production"
+        # --- Secrets -------------------------------------------------------
         - name: VIGILAGENT_DATABASE_HOST
           valueFrom:
             secretKeyRef:
               name: vigilagent-secrets
               key: db-host
+        - name: VIGILAGENT_DATABASE_USER
+          valueFrom:
+            secretKeyRef:
+              name: vigilagent-secrets
+              key: db-user
+              optional: true # falls back to the code default when absent
         - name: VIGILAGENT_DATABASE_PASSWORD
           valueFrom:
             secretKeyRef:
               name: vigilagent-secrets
               key: db-password
+        - name: VIGILAGENT_DATABASE_NAME
+          valueFrom:
+            secretKeyRef:
+              name: vigilagent-secrets
+              key: db-name
+              optional: true # falls back to the code default when absent
         - name: VIGILAGENT_REDIS_HOST
           valueFrom:
             secretKeyRef:
               name: vigilagent-secrets
               key: redis-host
-        - name: VIGILAGENT_NATS_HOST
-          value: "nats://nats:4222"
+        - name: VIGILAGENT_REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: vigilagent-secrets
+              key: redis-password
+              optional: true
         - name: VIGILAGENT_AUTH_JWT_SECRET
           valueFrom:
             secretKeyRef:
@@ -82,6 +103,27 @@ spec:
             secretKeyRef:
               name: vigilagent-secrets
               key: openai-key
+        # --- Boot-critical non-secrets -------------------------------------
+        # These are also in the ConfigMap; `env` wins over `envFrom`, so they are
+        # pinned here to keep them visibly next to the secrets they belong with
+        # and to make a stale ConfigMap unable to reintroduce the code defaults
+        # ("disable" / "*") that production validation rejects.
+        - name: VIGILAGENT_SERVER_ENV
+          value: "production"
+        - name: VIGILAGENT_DATABASE_SSLMODE
+          value: "require"
+        - name: VIGILAGENT_CORS_ALLOWED_ORIGINS
+          value: "https://app.vigilagent.com"
+        # The code reads nats.url (VIGILAGENT_NATS_URL). There is no NATS *host*
+        # setting, so VIGILAGENT_NATS_HOST was silently ignored.
+        - name: VIGILAGENT_NATS_URL
+          value: "nats://nats:4222"
+        # Migrations run from cmd/migrate (Kubernetes Job) before the rollout.
+        # An inline migration in every replica means N pods contending for the
+        # same advisory lock inside server.New() — a slow migration then looks
+        # like a pod that never binds :8080.
+        - name: VIGILAGENT_RUN_MIGRATIONS
+          value: "false"
         resources:
           requests:
             memory: "256Mi"
@@ -89,19 +131,30 @@ spec:
           limits:
             memory: "512Mi"
             cpu: "500m"
+        # Startup probe covers migration-free boot plus slow dependency retries
+        # (Postgres/Redis/NATS connect with backoff). 60 * 5s = 5 minutes.
+        # Liveness stays out of the way until the pod is up so a slow start is
+        # never mistaken for a dead process and restarted mid-boot.
+        startupProbe:
+          httpGet:
+            path: /api/v1/health
+            port: http
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 60
         livenessProbe:
           httpGet:
             path: /api/v1/health
             port: http
-          initialDelaySeconds: 15
-          periodSeconds: 20
+          initialDelaySeconds: 60
+          periodSeconds: 30
           timeoutSeconds: 5
-          failureThreshold: 3
+          failureThreshold: 5
         readinessProbe:
           httpGet:
             path: /api/v1/ready
             port: http
-          initialDelaySeconds: 5
+          initialDelaySeconds: 10
           periodSeconds: 10
           timeoutSeconds: 3
           failureThreshold: 3

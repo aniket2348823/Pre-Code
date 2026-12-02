@@ -2,7 +2,10 @@ package llm
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
+	"net/url"
+	"strings"
 	"sync"
 )
 
@@ -20,7 +23,63 @@ const (
 	ProviderNVIDIANIM  ProviderID = "nvidia_nim"
 	ProviderOpenRouter ProviderID = "openrouter"
 	ProviderDeepSeek   ProviderID = "deepseek"
+	ProviderCustom     ProviderID = "custom"
 )
+
+const (
+	// DefaultCustomBaseURL is the placeholder shown for a local OpenAI-compatible
+	// endpoint (e.g. freellmapi). Real value comes from llm.custom_base_url.
+	DefaultCustomBaseURL = "http://127.0.0.1:31415/v1"
+	// DefaultCustomModel is used when llm.custom_model is unset.
+	DefaultCustomModel = "custom"
+)
+
+// ValidateCustomBaseURL permits plaintext http:// only for loopback hosts and
+// requires https:// for everything else. A client-supplied base URL must never
+// be able to redirect a non-custom provider to an arbitrary server.
+func ValidateCustomBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid custom base URL: %w", err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("custom base URL must include a host")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+			return nil
+		}
+		return fmt.Errorf("http:// custom base URL is only allowed for localhost/loopback")
+	default:
+		return fmt.Errorf("unsupported custom base URL scheme %q", u.Scheme)
+	}
+}
+
+// RegisterCustomModel adds a modest price entry for a custom endpoint model so
+// ModelRouter can route to the "custom" provider even for analysis calls that
+// carry no explicit model. Existing entries are never overwritten.
+func RegisterCustomModel(model string) {
+	if model == "" {
+		model = DefaultCustomModel
+	}
+	priceTableMu.Lock()
+	defer priceTableMu.Unlock()
+	if _, ok := PriceTable[model]; ok {
+		return
+	}
+	PriceTable[model] = ModelInfo{
+		Name:            model,
+		Provider:        string(ProviderCustom),
+		InputCostPer1K:  0.001,
+		OutputCostPer1K: 0.002,
+		MaxTokens:       8192,
+		Capabilities:    []string{"tools", "vision", "reasoning"},
+	}
+}
 
 // ProviderInfo holds metadata about an LLM provider displayed in the UI.
 type ProviderInfo struct {
@@ -118,7 +177,7 @@ func hasPrefix(s, prefix string) bool {
 
 func ensureProviderCatalog() {
 	providerCatalogOnce.Do(func() {
-		providerCatalog = make(map[ProviderID]*ProviderCatalog, 9)
+		providerCatalog = make(map[ProviderID]*ProviderCatalog, 10)
 
 		// ═══════════════════════════════════════════════════════════════════
 		// OPENAI (July 2026)
@@ -642,6 +701,23 @@ func ensureProviderCatalog() {
 				{ID: "upstage/solar-pro-3", Name: "Solar Pro 3", Provider: "openrouter", ContextWindow: 131072, MaxOutput: 32768, InputCostPer1M: 3.00, OutputCostPer1M: 6.00, Capabilities: []string{"tools", "reasoning"}, Description: "Upstage Solar Pro 3"},
 				// ── DeepCogito via OpenRouter ──
 				{ID: "deepcogito/cogito-v2.1-671b", Name: "Cogito V2.1 671B", Provider: "openrouter", ContextWindow: 131072, MaxOutput: 32768, InputCostPer1M: 0.50, OutputCostPer1M: 1.50, Capabilities: []string{"tools", "reasoning"}, Description: "Cogito V2.1 671B"},
+			},
+		}
+
+		// ═══════════════════════════════════════════════════════════════════
+		// CUSTOM OPENAI-COMPATIBLE ENDPOINT (locally configured, optional)
+		// ═══════════════════════════════════════════════════════════════════
+		providerCatalog[ProviderCustom] = &ProviderCatalog{
+			Provider: ProviderInfo{
+				ID:          ProviderCustom,
+				Name:        "Custom Endpoint",
+				BaseURL:     DefaultCustomBaseURL,
+				KeyPrefix:   "custom-",
+				KeyHint:     "custom-... (or any string with X-LLM-Provider: custom)",
+				Description: "User-configured OpenAI-compatible endpoint (local/free servers)",
+			},
+			Models: []ModelCatalogEntry{
+				{ID: DefaultCustomModel, Name: "Custom Model", Provider: string(ProviderCustom), ContextWindow: 128000, MaxOutput: 8192, InputCostPer1M: 1.0, OutputCostPer1M: 2.0, Capabilities: []string{"tools", "vision", "reasoning"}, Description: "Model served by the configured custom endpoint"},
 			},
 		}
 	})

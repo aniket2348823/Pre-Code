@@ -86,10 +86,14 @@ func TestLocalDevKey_RejectedWhenDisabled(t *testing.T) {
 }
 
 func TestLocalDevKey_AcceptedWhenEnabled(t *testing.T) {
+	// Enabling the bypass is necessary but not sufficient: the environment must
+	// opt in explicitly and the peer must be loopback (see localDevPermitted).
+	t.Setenv(allowLocalDevEnv, "true")
 	a := NewAPIKeyAuth(nil)
 	a.AllowLocalDev()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Authorization", "Bearer local-dev")
+	req.RemoteAddr = "127.0.0.1:54321"
 
 	claims, err := a.Authenticate(req)
 	if err != nil {

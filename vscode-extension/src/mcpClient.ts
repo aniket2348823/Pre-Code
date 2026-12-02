@@ -112,7 +112,25 @@ export class VigilAgentMcpClient {
         return this.ready;
     }
 
+    // Both URLs are handed to the MCP child process, which forwards the API
+    // key (and BYOK key) to them as HTTP headers. Plain HTTP to a remote host
+    // would expose those credentials on the wire — refuse it before spawn.
+    private assertSecureUrls(): void {
+        for (const [label, url] of [['backend', this.backendUrl], ['gateway', this.gatewayUrl]] as const) {
+            if (!url) { continue; }
+            let parsed: URL;
+            try { parsed = new URL(url); } catch { throw new Error(`Invalid VigilAgent ${label} URL: ${url}`); }
+            if (parsed.protocol === 'http:' && !isLocalhostUrl(url)) {
+                throw new Error(
+                    `VigilAgent refuses to send API keys over plain HTTP to a remote ${label}. ` +
+                    'Use an https:// URL for remote servers (http://localhost is allowed for local development).'
+                );
+            }
+        }
+    }
+
     private async start(): Promise<void> {
+        this.assertSecureUrls();
         if (!this.binaryPath || !fs.existsSync(this.binaryPath)) {
             throw new Error(
                 `VigilAgent MCP binary not found at "${this.binaryPath}". ` +
@@ -136,6 +154,16 @@ export class VigilAgentMcpClient {
         const llmKey = await this.readLLMKey();
         if (llmKey) {
             env.VIGILAGENT_LLM_KEY = llmKey;
+        }
+        // Forward model/provider overrides so the MCP server passes them
+        // as X-LLM-Model / X-LLM-Provider headers to the backend.
+        const llmModel = await this.readStoredModel();
+        if (llmModel) {
+            env.VIGILAGENT_LLM_MODEL = llmModel;
+        }
+        const llmProvider = await this.readStoredProvider();
+        if (llmProvider) {
+            env.VIGILAGENT_LLM_PROVIDER = llmProvider;
         }
 
         this.proc = spawn(this.binaryPath, [], {
@@ -407,5 +435,21 @@ export class VigilAgentMcpClient {
 
     private async readLLMKey(): Promise<string | undefined> {
         return readStoredLLMKey(this.extensionContext);
+    }
+
+    private async readStoredProvider(): Promise<string | undefined> {
+        if (this.extensionContext) {
+            const stored = await this.extensionContext.secrets.get('vigilagent.selectedProvider');
+            if (stored) { return stored; }
+        }
+        return vscode.workspace.getConfiguration('vigilagent').get<string>('llmProvider', '');
+    }
+
+    private async readStoredModel(): Promise<string | undefined> {
+        if (this.extensionContext) {
+            const stored = await this.extensionContext.secrets.get('vigilagent.selectedModel');
+            if (stored) { return stored; }
+        }
+        return vscode.workspace.getConfiguration('vigilagent').get<string>('llmModel', '');
     }
 }

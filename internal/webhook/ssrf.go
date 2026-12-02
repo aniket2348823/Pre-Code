@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -161,6 +162,136 @@ func (v *SSRFValidator) isPrivateIP(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// checkIP is the single authoritative "may we connect to this IP?" decision.
+// It rejects private/reserved ranges and the explicit blocked addresses, and is
+// used by both URL validation and the delivery dialer's connect-time guard.
+func (v *SSRFValidator) checkIP(ip net.IP) error {
+	if ip == nil {
+		return fmt.Errorf("refusing to connect: unparseable address")
+	}
+	normalized := normalizeIP(ip)
+	for _, blocked := range v.blockedHosts {
+		if blockedIP := net.ParseIP(blocked); blockedIP != nil {
+			if normalized.Equal(normalizeIP(blockedIP)) {
+				return fmt.Errorf("IP %s is blocked", ip.String())
+			}
+		}
+	}
+	if v.isPrivateIP(ip) {
+		return fmt.Errorf("IP %s is in a private/reserved range", ip.String())
+	}
+	// Unspecified/multicast are never valid webhook destinations and can be
+	// used to reach local services through aliasing (e.g. 0.0.0.0).
+	if normalized.IsUnspecified() || normalized.IsMulticast() {
+		return fmt.Errorf("IP %s is unspecified or multicast", ip.String())
+	}
+	return nil
+}
+
+// ipResolver resolves a hostname to IPs. *net.Resolver satisfies it; tests
+// inject a fake to simulate DNS rebinding.
+type ipResolver interface {
+	LookupIP(ctx context.Context, network, host string) ([]net.IP, error)
+}
+
+// safeDialer dials webhook endpoints with a connect-time SSRF guard.
+//
+// ValidateEndpoint only checks the addresses returned by the resolver at
+// registration/first-delivery time; the HTTP client resolves again when it
+// dials, so a DNS-rebinding hostname could pass validation and then resolve to
+// 169.254.169.254. This dialer closes that window twice:
+//
+//  1. it resolves the host itself and refuses any private/reserved answer, then
+//     dials the literal IP (pinning the resolution, no second lookup), and
+//  2. net.Dialer.Control re-checks the address the kernel is about to connect
+//     to, which is the last point before the socket is created.
+type safeDialer struct {
+	validator *SSRFValidator
+	resolver  ipResolver
+	dialer    *net.Dialer
+}
+
+// newSafeDialer builds a dialer. A nil resolver falls back to net.DefaultResolver.
+func newSafeDialer(v *SSRFValidator, resolver ipResolver) *safeDialer {
+	if v == nil {
+		v = NewSSRFValidator()
+	}
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	d := &safeDialer{validator: v, resolver: resolver}
+	d.dialer = &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		// Control runs after DNS resolution, immediately before connect(), with
+		// the concrete ip:port about to be dialed. This is the TOCTOU-proof
+		// check: a rebinding hostname cannot swap the address past it.
+		Control: func(network, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("webhook dial: refusing unparseable address %q", address)
+			}
+			ip := net.ParseIP(host)
+			if ip == nil {
+				return fmt.Errorf("webhook dial: refusing unresolved address %q", address)
+			}
+			if err := d.validator.checkIP(ip); err != nil {
+				return fmt.Errorf("webhook dial to %s refused: %w", address, err)
+			}
+			return nil
+		},
+	}
+	return d
+}
+
+// DialContext resolves, validates every resolved address, then dials the
+// validated literal IP so the connection cannot be redirected by a second DNS
+// answer.
+func (d *safeDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("webhook dial: invalid address %q: %w", address, err)
+	}
+
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		ips, err = d.resolver.LookupIP(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("webhook dial: resolve %q: %w", host, err)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("webhook dial: %q resolved to no addresses", host)
+	}
+	for _, ip := range ips {
+		if err := d.validator.checkIP(ip); err != nil {
+			return nil, fmt.Errorf("webhook dial to %q refused: %w", host, err)
+		}
+	}
+
+	// Dial the validated address literally: no further resolution happens, and
+	// Control re-validates the same IP as a defence in depth.
+	target := net.JoinHostPort(ips[0].String(), port)
+	return d.dialer.DialContext(ctx, network, target)
+}
+
+// newSafeTransport returns the delivery transport used for outbound webhooks.
+// It pairs the connect-time guarded dialer with sane TLS/timeout settings.
+func newSafeTransport(v *SSRFValidator, resolver ipResolver) *http.Transport {
+	return &http.Transport{
+		DialContext:           newSafeDialer(v, resolver).DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       30 * time.Second,
+	}
 }
 
 // ValidateEndpoint validates a webhook endpoint URL.

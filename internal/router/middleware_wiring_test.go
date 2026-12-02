@@ -1,8 +1,11 @@
 package router
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/vigilagent/vigilagent/internal/config"
 	"github.com/vigilagent/vigilagent/internal/cors"
 	"github.com/vigilagent/vigilagent/internal/idempotency"
+	"github.com/vigilagent/vigilagent/internal/ipfilter"
 	"github.com/vigilagent/vigilagent/internal/requestid"
 )
 
@@ -613,4 +617,118 @@ func TestRunPipeline_NilPipeline(t *testing.T) {
 	// pipeline is nil
 	result := r.runPipeline(nil, &pipelineRequest{Description: "test"})
 	assert.Nil(t, result)
+}
+
+// TestNewWithMiddleware_MountsProductionHardeningStack is the regression guard
+// for the production wiring gap: NewWithMiddleware used to mount only CORS,
+// timeout, request-id and redaction, so the body-size cap, security headers,
+// JWT revocation and audit layers were silently absent on the path the server
+// actually uses. Both constructors must now mount the same hardening stack,
+// exactly once.
+func TestNewWithMiddleware_MountsProductionHardeningStack(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.CORS.AllowedOrigins = []string{"https://app.example.com"}
+
+	// Probe handler that surfaces the body cap: reading more than 2 MiB must
+	// yield *http.MaxBytesError, which a real JSON handler turns into a 413.
+	probe := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if _, err := io.ReadAll(req.Body); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// build is the production configuration shape: request-id + timeout + CORS,
+	// i.e. everything server.buildMiddlewareConfig supplies apart from IPFilter.
+	build := func() *MiddlewareConfig {
+		return &MiddlewareConfig{
+			RequestID: true,
+			Timeout:   5 * time.Second,
+			CORS: &cors.Config{
+				AllowOrigins: []string{"https://app.example.com"},
+				AllowMethods: []string{"GET", "POST"},
+				AllowHeaders: []string{"Content-Type", "Authorization"},
+				MaxAge:       3600,
+			},
+		}
+	}
+
+	constructors := map[string]func() *Router{
+		"New":               func() *Router { return New(Options{Config: cfg}) },
+		"NewWithMiddleware": func() *Router { return NewWithMiddleware(Options{Config: cfg}, build()) },
+	}
+
+	for name, construct := range constructors {
+		t.Run(name, func(t *testing.T) {
+			r := construct()
+			t.Cleanup(r.Shutdown)
+			r.Post("/mw-hardening-probe", probe)
+
+			// 1. Security headers — mounted by setupHardeningMiddleware.
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", "/api/v1/health", nil)
+			req.Header.Set("X-Request-Id", "hardening-probe-id")
+			r.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("health: expected 200, got %d", rec.Code)
+			}
+			if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+				t.Errorf("missing hardening header: X-Frame-Options=%q, want DENY", got)
+			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Errorf("missing hardening header: X-Content-Type-Options=%q, want nosniff", got)
+			}
+
+			// 2. Request ID — exactly-once mount must preserve a caller-sent ID.
+			if got := rec.Header().Get("X-Request-Id"); got != "hardening-probe-id" {
+				t.Errorf("X-Request-Id=%q, want hardening-probe-id", got)
+			}
+
+			// 3. Body cap — 3 MiB exceeds the global 2 MiB limit.
+			oversized := strings.Repeat("a", 3<<20)
+			rec = httptest.NewRecorder()
+			req = httptest.NewRequest("POST", "/mw-hardening-probe", strings.NewReader(oversized))
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Errorf("oversized body: expected 413, got %d", rec.Code)
+			}
+
+			// 4. A body under the cap still succeeds (cap is a limit, not a block).
+			rec = httptest.NewRecorder()
+			req = httptest.NewRequest("POST", "/mw-hardening-probe", strings.NewReader(`{"ok":true}`))
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("small body: expected 200, got %d", rec.Code)
+			}
+		})
+	}
+
+	// The production config now supplies an IP filter (previously never set, so
+	// setupSecurityMiddleware's IPFilter branch never ran).
+	t.Run("IPFilter", func(t *testing.T) {
+		filter := ipfilter.NewFilter()
+		filter.DenyAll()
+
+		mcfg := build()
+		mcfg.IPFilter = filter
+		r := NewWithMiddleware(Options{Config: cfg}, mcfg)
+		t.Cleanup(r.Shutdown)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/api/v1/health", nil)
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("deny-all IP filter: expected 403, got %d", rec.Code)
+		}
+	})
 }

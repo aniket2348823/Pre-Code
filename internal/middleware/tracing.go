@@ -3,7 +3,6 @@ package middleware
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"net"
 	"net/http"
 
@@ -71,7 +70,7 @@ func (r *tracingRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if h, ok := r.ResponseWriter.(http.Hijacker); ok {
 		return h.Hijack()
 	}
-	return nil, nil, fmt.Errorf("underlying ResponseWriter does not implement http.Hijacker")
+	return nil, nil, ErrNoHijacker
 }
 
 // StartSpan starts a new span in the given context.

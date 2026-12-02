@@ -1,8 +1,10 @@
 package security
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -288,5 +290,177 @@ func TestScanString_ContextTruncation(t *testing.T) {
 	}
 	if len(result.Leaks[0].Context) > 130 {
 		t.Errorf("context should be truncated, got length %d", len(result.Leaks[0].Context))
+	}
+}
+
+// flushRecorder records how many body bytes had reached the client at each
+// flush so streaming behaviour can be asserted.
+type flushRecorder struct {
+	*httptest.ResponseRecorder
+	flushes  int
+	snapshot []int
+}
+
+func (f *flushRecorder) Flush() {
+	f.flushes++
+	f.snapshot = append(f.snapshot, f.Body.Len())
+	f.ResponseRecorder.Flush()
+}
+
+func TestRedactorWriter_ImplementsFlusher(t *testing.T) {
+	// Compile-time assertion.
+	var _ http.Flusher = (*redactorWriter)(nil)
+
+	rec := httptest.NewRecorder()
+	rw := newRedactorWriter(rec, NewCredentialScanner(), nil)
+
+	// Runtime assertion: downstream handlers rely on this type assertion.
+	flusher, ok := interface{}(rw).(http.Flusher)
+	if !ok {
+		t.Fatal("redactorWriter must satisfy http.Flusher")
+	}
+	flusher.Flush() // must not panic on an empty response
+}
+
+func TestRedactorWriter_SSEPassesThroughAndFlushes(t *testing.T) {
+	scanner := NewCredentialScanner()
+	chunks := []string{
+		"data: {\"delta\":\"api_key = \\\"abcdefghij1234567890abcdefghij\\\"\"}\n\n",
+		"data: {\"delta\":\"second\"}\n\n",
+		"data: [DONE]\n\n",
+	}
+
+	var cum []int
+	total := 0
+	for _, c := range chunks {
+		total += len(c)
+		cum = append(cum, total)
+	}
+
+	rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		for _, c := range chunks {
+			if _, err := io.WriteString(w, c); err != nil {
+				t.Errorf("write: %v", err)
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	})
+
+	CredentialLeakMiddleware(scanner)(handler).ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", nil))
+
+	got := rec.Body.String()
+	want := strings.Join(chunks, "")
+	if got != want {
+		t.Errorf("SSE body must pass through unmodified\n got: %q\nwant: %q", got, want)
+	}
+	if strings.Contains(got, "[REDACTED") {
+		t.Error("SSE body must not be rewritten by the redactor")
+	}
+	if rec.Header().Get("Content-Type") != "text/event-stream" {
+		t.Errorf("content type changed: %q", rec.Header().Get("Content-Type"))
+	}
+	// Every chunk must have reached the client (bytes flushed) before the next
+	// chunk was written, i.e. cumulative length i appears in the flush snapshots.
+	for i, wantLen := range cum {
+		seen := false
+		for _, n := range rec.snapshot {
+			if n == wantLen {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			t.Errorf("chunk %d: no flush delivered exactly %d bytes; snapshots=%v", i, wantLen, rec.snapshot)
+		}
+	}
+	if len(rec.snapshot) == 0 || rec.snapshot[len(rec.snapshot)-1] != total {
+		t.Errorf("final flush should deliver all %d bytes, snapshots=%v", total, rec.snapshot)
+	}
+	if !rec.Flushed {
+		t.Error("downstream writer should have been flushed")
+	}
+	if cl := rec.Header().Get("Content-Length"); cl != "" {
+		t.Errorf("streaming response must not carry Content-Length, got %q", cl)
+	}
+}
+
+func TestRedactorWriter_JSONStillRedacted(t *testing.T) {
+	scanner := NewCredentialScanner()
+	secret := "AKIAIOSFODNN7EXAMPLE"
+	body := `{"aws_access_key_id":"` + secret + `","note":"hello"}`
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	})
+
+	rec := httptest.NewRecorder()
+	CredentialLeakMiddleware(scanner)(handler).ServeHTTP(rec, httptest.NewRequest("GET", "/api", nil))
+
+	got := rec.Body.String()
+	if strings.Contains(got, secret) {
+		t.Errorf("JSON response must still be redacted: %q", got)
+	}
+	if !strings.Contains(got, "[REDACTED_AWS_KEY]") {
+		t.Errorf("expected redaction marker, got %q", got)
+	}
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected status 200, got %d", rec.Code)
+	}
+}
+
+func TestRedactorWriter_JSONContentLengthAfterRedaction(t *testing.T) {
+	scanner := NewCredentialScanner()
+	secret := "AKIAIOSFODNN7EXAMPLE"
+	original := `{"aws_access_key_id":"` + secret + `","note":"hello"}`
+	mw := CredentialLeakMiddleware(scanner)
+
+	// 1. Stale Content-Length set by the handler must be dropped, not reused.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(original)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, original)
+	})
+	rec := httptest.NewRecorder()
+	mw(handler).ServeHTTP(rec, httptest.NewRequest("GET", "/api", nil))
+
+	redacted := rec.Body.String()
+	if len(redacted) == len(original) {
+		t.Fatalf("test setup: redaction should change length (orig=%d redacted=%d)", len(original), len(redacted))
+	}
+	if cl := rec.Header().Get("Content-Length"); cl != "" {
+		t.Errorf("stale Content-Length must be removed, got %q for body of %d bytes", cl, len(redacted))
+	}
+
+	// 2. Over a real server the recomputed length must match the sent body.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", strconv.Itoa(len(original)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, original)
+		})).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	sent, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if strings.Contains(string(sent), secret) {
+		t.Error("secret leaked over the wire")
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != int64(len(sent)) {
+		t.Errorf("Content-Length %d does not match body length %d", resp.ContentLength, len(sent))
 	}
 }

@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { Suggestion } from './client';
+import { Suggestion, VigilAgentClient } from './client';
 import { SuggestionStore, suggestionRange } from './suggestionStore';
 
 /**
@@ -14,7 +14,7 @@ import { SuggestionStore, suggestionRange } from './suggestionStore';
 export class SuggestionCodeActionProvider implements vscode.CodeActionProvider {
     public static readonly providedCodeActionKinds = [vscode.CodeActionKind.QuickFix];
 
-    constructor(private store: SuggestionStore) {}
+    constructor(private store: SuggestionStore, private client?: VigilAgentClient) {}
 
     provideCodeActions(
         document: vscode.TextDocument,
@@ -39,6 +39,10 @@ export class SuggestionCodeActionProvider implements vscode.CodeActionProvider {
                 );
                 apply.edit = new vscode.WorkspaceEdit();
                 apply.edit.replace(document.uri, sRange, suggestion.replacement);
+                // Record skill outcome for learning
+                if (this.client) {
+                    this.client.recordSkillOutcome(suggestion, 'accepted').catch(() => {});
+                }
                 apply.isPreferred = suggestion.corroborated === true;
                 apply.diagnostics = this.diagnosticsFor(document.uri, suggestion);
                 actions.push(apply);
@@ -53,6 +57,10 @@ export class SuggestionCodeActionProvider implements vscode.CodeActionProvider {
                 title: 'Dismiss suggestion',
                 arguments: [document.uri, suggestion.id]
             };
+            // Record skill outcome for learning
+            if (this.client) {
+                this.client.recordSkillOutcome(suggestion, 'rejected').catch(() => {});
+            }
             actions.push(dismiss);
         }
 

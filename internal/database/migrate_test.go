@@ -53,6 +53,76 @@ func TestMigrationVersion_SortOrder(t *testing.T) {
 	}
 }
 
+func TestIndexMigrations(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{
+		"000001_init.up.sql", "000001_init.down.sql",
+		"000002_more.up.sql", "000002_more.down.sql",
+		"readme.txt",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("SELECT 1;"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	up, err := indexMigrations(dir, "up")
+	if err != nil {
+		t.Fatalf("indexMigrations(up): %v", err)
+	}
+	if len(up) != 2 || up[1] == "" || up[2] == "" {
+		t.Fatalf("up map = %#v, want versions 1 and 2", up)
+	}
+
+	down, err := indexMigrations(dir, "down")
+	if err != nil {
+		t.Fatalf("indexMigrations(down): %v", err)
+	}
+	if len(down) != 2 || down[1] == "" || down[2] == "" {
+		t.Fatalf("down map = %#v, want versions 1 and 2", down)
+	}
+}
+
+func TestDownPlan(t *testing.T) {
+	available := map[int]string{1: "1.down.sql", 2: "2.down.sql", 3: "3.down.sql"}
+
+	got, err := downPlan([]int{1, 2, 3}, available, 1)
+	if err != nil {
+		t.Fatalf("downPlan(1): %v", err)
+	}
+	if len(got) != 1 || got[0] != 3 {
+		t.Fatalf("downPlan(1) = %v, want [3]", got)
+	}
+
+	got, err = downPlan([]int{3, 1, 2}, available, 0)
+	if err != nil {
+		t.Fatalf("downPlan(all): %v", err)
+	}
+	want := []int{3, 2, 1}
+	if len(got) != len(want) {
+		t.Fatalf("downPlan(all) = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("downPlan(all) = %v, want %v", got, want)
+		}
+	}
+
+	if _, err := downPlan([]int{4}, available, 0); err == nil {
+		t.Fatal("downPlan with no down file: expected error, got nil")
+	}
+}
+
+func TestMigrateDown_EmptyDir(t *testing.T) {
+	dir := t.TempDir()
+	reverted, err := MigrateDown(context.Background(), nil, dir, 1)
+	if err != nil {
+		t.Fatalf("expected nil error for empty dir, got %v", err)
+	}
+	if reverted != 0 {
+		t.Fatalf("reverted = %d, want 0", reverted)
+	}
+}
+
 func TestMigrate_EmptyDir(t *testing.T) {
 	dir := t.TempDir()
 	err := Migrate(context.Background(), nil, dir)

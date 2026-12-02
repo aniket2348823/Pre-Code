@@ -5,11 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 )
+
+// ErrSnapshotNotFound is returned when a snapshot ID is unknown. It is wrapped
+// by Compare and MarshalSnapshot so callers can use errors.Is.
+var ErrSnapshotNotFound = errors.New("configdrift: snapshot not found")
 
 // Snapshot captures the configuration state at a point in time.
 type Snapshot struct {
@@ -87,7 +92,7 @@ func (d *Detector) Compare(snapshotID string) (*DriftReport, error) {
 
 	snap, ok := d.snapshots[snapshotID]
 	if !ok {
-		return nil, fmt.Errorf("snapshot %s not found", snapshotID)
+		return nil, fmt.Errorf("%w: %s", ErrSnapshotNotFound, snapshotID)
 	}
 
 	report := &DriftReport{SnapshotID: snapshotID}
@@ -157,7 +162,7 @@ func (d *Detector) MarshalSnapshot(id string) ([]byte, error) {
 
 	snap, ok := d.snapshots[id]
 	if !ok {
-		return nil, fmt.Errorf("snapshot %s not found", id)
+		return nil, fmt.Errorf("%w: %s", ErrSnapshotNotFound, id)
 	}
 	return json.Marshal(snap)
 }

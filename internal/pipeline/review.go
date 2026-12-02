@@ -54,6 +54,22 @@ type ReviewReport struct {
 	DeterministicFindings []scanner.Finding `json:"deterministic_findings"`
 	// Reviewer outputs from all parallel specialized LLMs.
 	Reviewers []ReviewerOutput `json:"reviewers"`
+	// Verdict is the aggregate reviewer verdict: "pass", "warn", "fail", or
+	// "no_verdict". "no_verdict" means no reviewer LLM produced a usable
+	// verdict — the report is INCOMPLETE and must never be read as a pass.
+	Verdict string `json:"verdict"`
+	// Scanned reports whether at least one reviewer LLM actually returned a
+	// verdict. false means nobody reviewed the code.
+	Scanned bool `json:"scanned"`
+	// Degraded lists every coverage gap (unavailable/partial reviewers, skipped
+	// or failing analyzers). Non-empty means this is not a clean pass, even when
+	// Verdict is "pass" and there are zero findings.
+	Degraded []string `json:"degraded,omitempty"`
+	// AnalyzersSkipped and AnalyzerErrors are copied verbatim from the
+	// deterministic engine so a "0 findings" report cannot hide an analyzer
+	// (semgrep/bandit) that never ran.
+	AnalyzersSkipped map[string]string `json:"analyzers_skipped,omitempty"`
+	AnalyzerErrors   map[string]string `json:"analyzer_errors,omitempty"`
 	// Suggestions are line-anchored accept/reject fixes (role-attributed).
 	// Each carries the exact line range + replacement text so the consumer
 	// (VS Code quick fix, MCP tool, CLI) can offer apply/dismiss per line.
@@ -108,6 +124,7 @@ type Suggestion struct {
 	LineStart    int     `json:"line_start"` // 1-indexed, inclusive
 	LineEnd      int     `json:"line_end"`   // 1-indexed, inclusive
 	Message      string  `json:"message"`
+	Original     string  `json:"original,omitempty"`    // exact original text being replaced (for diff display)
 	Replacement  string  `json:"replacement,omitempty"` // exact text to swap in (empty = description only)
 	Confidence   float64 `json:"confidence"`
 	Corroborated bool    `json:"corroborated,omitempty"` // deterministic engine agreed on a nearby line
@@ -250,6 +267,10 @@ func (szp *ShiftZeroPipeline) Run(ctx context.Context, req *ReviewRequest) (*Rev
 		Filename: filename,
 	})
 	report.DeterministicFindings = scanReport.Findings
+	// Analyzer coverage is part of the report contract: /review must never say
+	// "0 findings" while an analyzer was skipped or crashed.
+	report.AnalyzersSkipped = scanReport.AnalyzersSkipped
+	report.AnalyzerErrors = scanReport.AnalyzerErrors
 
 	// Also run the full validation pipeline (schema + requirements + compliance + scan).
 	if szp.pipeline != nil {
@@ -261,14 +282,21 @@ func (szp *ShiftZeroPipeline) Run(ctx context.Context, req *ReviewRequest) (*Rev
 		}
 		pipelineRep := szp.pipeline.Run(ctx, pipelineReq)
 		if !pipelineRep.Passed {
-			report.DeterministicFindings = append(report.DeterministicFindings, scanReport.Findings...)
-			for _, reason := range pipelineRep.Reasons {
-				report.DeterministicFindings = append(report.DeterministicFindings, scanner.Finding{
-					Severity: scanner.SeverityHigh,
-					Message:  reason,
-					Filename: filename,
+			// scanReport.Findings is already in DeterministicFindings (set above).
+			// Never append it a second time — build a fresh slice containing only
+			// the new pipeline-derived reasons.
+			pipelineFindings := make([]scanner.Finding, 0, len(pipelineRep.Reasons))
+			for i, reason := range pipelineRep.Reasons {
+				ruleID := fmt.Sprintf("pipeline-reason-%d", i)
+				pipelineFindings = append(pipelineFindings, scanner.Finding{
+					RuleID:      ruleID,
+					Severity:    scanner.SeverityHigh,
+					Message:     reason,
+					Filename:    filename,
+					Fingerprint: scanner.ComputeFingerprint(filename, 0, reason, ruleID),
 				})
 			}
+			report.DeterministicFindings = append(report.DeterministicFindings, pipelineFindings...)
 		}
 	}
 
@@ -287,6 +315,11 @@ func (szp *ShiftZeroPipeline) Run(ctx context.Context, req *ReviewRequest) (*Rev
 		reviewers, _ = szp.runSingleCallReviewers(ctx, reviewerContext, req.Prompt)
 	}
 	report.Reviewers = reviewers
+	// Reviewer coverage decides whether this report may claim a verdict at all.
+	// A run where every reviewer LLM failed must not look like a clean pass just
+	// because no findings came back.
+	var reviewerDegraded []string
+	report.Verdict, report.Scanned, reviewerDegraded = reviewerCoverage(reviewers)
 
 	// Line-anchored accept/reject suggestions (deterministic + LLM, corroborated).
 	report.Suggestions = szp.buildSuggestions(scanReport.Findings, reviewers)
@@ -351,11 +384,31 @@ func (szp *ShiftZeroPipeline) Run(ctx context.Context, req *ReviewRequest) (*Rev
 	// Skipped entirely in SuggestionMode — the engine never auto-rewrites code;
 	// the user accepts or rejects each line-anchored suggestion instead.
 	// ════════════════════════════════════════════════════════════════
+	// fixDegraded is folded into report.Degraded at the end so a rejected fix
+	// is visible as a coverage gap instead of silently looking like a pass.
+	var fixDegraded []string
 	if !szp.SuggestionMode && score.Failed > 0 {
 		for retry := 0; retry < 2; retry++ {
-			// Ask the Security Reviewer to fix the issues.
-			fixedCode, fixErr := szp.runSecurityFix(ctx, mainResponse, scanReport.Findings, reviewers)
+			// Ask the Security Reviewer to fix the issues. The ORIGINAL prompt is
+			// threaded through so the fix cannot drift from the user's intent.
+			fixedCode, fixErr := szp.runSecurityFix(ctx, req.Prompt, mainResponse, scanReport.Findings, reviewers)
 			if fixErr != nil {
+				break
+			}
+
+			// An empty (or implausibly short) fix would erase the answer. Keep
+			// the previous response, record a degraded/fail entry and stop.
+			trimmed := strings.TrimSpace(fixedCode)
+			if trimmed == "" || len(trimmed) < len(strings.TrimSpace(mainResponse))/minFixOutputRatio {
+				fixDegraded = append(fixDegraded, fmt.Sprintf("security_fix_empty_or_short: retry %d", retry+1))
+				report.Evidence = append(report.Evidence, confidence.Evidence{
+					Source:   "revalidation",
+					Verdict:  "fail",
+					Severity: "high",
+					Detail:   fmt.Sprintf("Retry %d: security fix returned empty or unreasonably short code; keeping previous output", retry+1),
+					Weight:   0.9,
+				})
+				report.Confidence = szp.confidence.Score(report.Evidence)
 				break
 			}
 
@@ -369,6 +422,8 @@ func (szp *ShiftZeroPipeline) Run(ctx context.Context, req *ReviewRequest) (*Rev
 				Code:     fixedCode,
 				Filename: filename,
 			})
+			report.AnalyzersSkipped = scanReport.AnalyzersSkipped
+			report.AnalyzerErrors = scanReport.AnalyzerErrors
 
 			// Re-check with reviewers if issues remain.
 			if len(scanReport.Findings) == 0 {
@@ -394,6 +449,10 @@ func (szp *ShiftZeroPipeline) Run(ctx context.Context, req *ReviewRequest) (*Rev
 			})
 			report.Confidence = szp.confidence.Score(report.Evidence)
 		}
+		// The reviewer verdict was computed before any fixes. Derive the final
+		// verdict from the last scan state: remaining critical/high findings
+		// must never be reported as a pass. Never upgrade a no_verdict.
+		report.Verdict = verdictWithFindings(report.Verdict, scanReport.Findings)
 	}
 
 	// ════════════════════════════════════════════════════════════════
@@ -401,6 +460,19 @@ func (szp *ShiftZeroPipeline) Run(ctx context.Context, req *ReviewRequest) (*Rev
 	// ════════════════════════════════════════════════════════════════
 	report.FinalOutput = mainResponse
 	report.Duration = time.Since(start)
+	// Degradation is the machine-readable "do not trust this as a pass" signal.
+	// It covers both reviewer coverage and analyzer coverage, because either can
+	// silently turn a review into a rubber stamp.
+	degraded := append([]string{}, reviewerDegraded...)
+	degraded = append(degraded, fixDegraded...)
+	degraded = append(degraded, scanCoverageDegraded(report.AnalyzersSkipped, report.AnalyzerErrors)...)
+	report.Degraded = degraded
+	if cov, ok := coverageEvidence(report.Degraded); ok {
+		// Feed coverage into the confidence engine too: with zero evidence it
+		// returns A+ ("No evidence collected"), which would read as a pass.
+		report.Evidence = append(report.Evidence, cov)
+		report.Confidence = szp.confidence.Score(report.Evidence)
+	}
 	report.Summary = szp.buildSummary(report)
 
 	return report, nil
@@ -577,7 +649,7 @@ Think like an adversary. Find the weaknesses that defenders miss.`,
 }
 
 // reviewerTimeout is the maximum time a single reviewer LLM call can take.
-const reviewerTimeout = 30 * time.Second
+const reviewerTimeout = 5 * time.Minute
 
 // maxKnowledgeGraphNodes limits BFS traversals to prevent CPU saturation.
 const maxKnowledgeGraphNodes = 20
@@ -696,14 +768,22 @@ func (szp *ShiftZeroPipeline) runSingleCallReviewers(ctx context.Context, review
 		Messages:    messages,
 	})
 	if err != nil {
-		slog.Warn("single-call reviewers failed, falling back to parallel", "error", err)
-		return szp.runReviewersInParallel(ctx, reviewerContext, prompt), nil
+		slog.Warn("single-call reviewers failed, skipping parallel fallback to avoid overwhelming provider", "error", err)
+		return []ReviewerOutput{
+			{Name: "security", Role: "Principal Security Architect", Verdict: "error", Findings: []string{"single-call review failed: " + err.Error()}},
+			{Name: "architecture", Role: "Staff Software Engineer", Verdict: "error", Findings: []string{"single-call review failed"}},
+			{Name: "compliance", Role: "DevSecOps Engineer", Verdict: "error", Findings: []string{"single-call review failed"}},
+			{Name: "cost", Role: "Cloud Architect & Startup CTO", Verdict: "error", Findings: []string{"single-call review failed"}},
+			{Name: "red_team", Role: "Red Team Agent", Verdict: "error", Findings: []string{"single-call review failed"}},
+		}, nil
 	}
 
 	outputs, suggestions, ok := parseSingleCallReviewContent(resp.Content)
 	if !ok {
-		slog.Warn("single-call reviewers returned unparseable content, falling back to parallel")
-		return szp.runReviewersInParallel(ctx, reviewerContext, prompt), nil
+		slog.Warn("single-call reviewers returned unparseable content, using raw output")
+		return []ReviewerOutput{
+			{Name: "security", Role: "Principal Security Architect", Verdict: "warn", Findings: []string{"unparseable review output"}, RawOutput: resp.Content},
+		}, nil
 	}
 
 	// Attribute each line-anchored suggestion to its owning reviewer output so
@@ -877,6 +957,7 @@ func (szp *ShiftZeroPipeline) buildSuggestions(detFindings []scanner.Finding, re
 			LineStart:   f.Line,
 			LineEnd:     f.Line,
 			Message:     f.Message,
+			Original:    f.Snippet,
 			Replacement: f.Fix,
 			Confidence:  f.Confidence,
 		})
@@ -900,6 +981,9 @@ func (szp *ShiftZeroPipeline) buildSuggestions(detFindings []scanner.Finding, re
 					s.Confidence = clampF(s.Confidence+0.15, 0, 1)
 					break
 				}
+			}
+			if s.Original == "" {
+				s.Original = s.Message
 			}
 			suggestions = append(suggestions, s)
 		}
@@ -927,8 +1011,13 @@ func absInt(v int) int {
 	return v
 }
 
-// runSecurityFix asks the Security Reviewer to fix the identified issues.
-func (szp *ShiftZeroPipeline) runSecurityFix(ctx context.Context, originalCode string, findings []scanner.Finding, reviewers []ReviewerOutput) (string, error) {
+// minFixOutputRatio guards against an LLM "fix" that is implausibly short
+// compared with the original answer (a truncation or empty reply).
+const minFixOutputRatio = 4
+
+// runSecurityFix asks the Security Reviewer to fix the identified issues while
+// preserving the developer's original intent (prompt).
+func (szp *ShiftZeroPipeline) runSecurityFix(ctx context.Context, prompt string, originalCode string, findings []scanner.Finding, reviewers []ReviewerOutput) (string, error) {
 	if szp.llmRouter == nil {
 		return originalCode, fmt.Errorf("no LLM router configured")
 	}
@@ -949,8 +1038,8 @@ func (szp *ShiftZeroPipeline) runSecurityFix(ctx context.Context, originalCode s
 	}
 
 	messages := []llm.Message{
-		{Role: "system", Content: "You are a code improvement engine. Return ONLY the fixed code. No explanations, no markdown, just clean code. Fix every security issue identified."},
-		{Role: "user", Content: fmt.Sprintf("Security findings to fix:\n%s\n\nReviewer suggestions:\n%s\n\nOriginal code:\n```%s\n%s\n```\n\nReturn the COMPLETE fixed code:", findingsText.String(), strings.Join(suggestions, "\n"), "go", originalCode)},
+		{Role: "system", Content: "You are a code improvement engine. Return ONLY the fixed code. No explanations, no markdown, just clean code. Fix every security issue identified. PRESERVE ORIGINAL INTENT: fix security issues without changing what the developer originally asked for."},
+		{Role: "user", Content: fmt.Sprintf("Original developer request (PRESERVE THIS INTENT):\n%s\n\nSecurity findings to fix:\n%s\n\nReviewer suggestions:\n%s\n\nOriginal code:\n```%s\n%s\n```\n\nReturn the COMPLETE fixed code — keep the original functionality and intent:", prompt, findingsText.String(), strings.Join(suggestions, "\n"), "go", originalCode)},
 	}
 
 	// Apply reviewer timeout to prevent re-validation loop from blocking indefinitely.
@@ -1105,6 +1194,109 @@ func (szp *ShiftZeroPipeline) extractSkills(findings []scanner.Finding, reviewer
 	return skills
 }
 
+// totalReviewerRoles is the number of specialized reviewer roles the pipeline
+// expects to hear from (security, architecture, compliance, cost, red_team).
+const totalReviewerRoles = 5
+
+// reviewerCoverage derives the report-level verdict, scan coverage, and the
+// degradation list from per-reviewer outputs. A reviewer with an "error" (or
+// empty) verdict did not review anything: it must not count as a pass.
+func reviewerCoverage(reviewers []ReviewerOutput) (verdict string, scanned bool, degraded []string) {
+	succeeded := 0
+	anyFail, anyWarn := false, false
+	for _, r := range reviewers {
+		switch strings.ToLower(strings.TrimSpace(r.Verdict)) {
+		case "", "error":
+			continue
+		case "fail":
+			anyFail = true
+		case "warn":
+			anyWarn = true
+		}
+		succeeded++
+	}
+
+	if succeeded == 0 {
+		// No reviewer verdict exists — there is nothing to pass.
+		return "no_verdict", false, []string{"reviewers_unavailable"}
+	}
+
+	verdict = "pass"
+	if anyWarn {
+		verdict = "warn"
+	}
+	if anyFail {
+		verdict = "fail"
+	}
+	if succeeded < totalReviewerRoles {
+		degraded = append(degraded, fmt.Sprintf("reviewers_partial: %d/%d", succeeded, totalReviewerRoles))
+	}
+	return verdict, true, degraded
+}
+
+// verdictWithFindings derives a final verdict from the reviewer verdict and the
+// LAST scan state. It only ever makes the verdict stricter: critical/high
+// findings force "fail", medium findings force at least "warn". An incomplete
+// review ("no_verdict") is never upgraded to a definitive verdict.
+func verdictWithFindings(reviewVerdict string, findings []scanner.Finding) string {
+	if reviewVerdict == "no_verdict" {
+		return reviewVerdict
+	}
+	criticalOrHigh, medium := false, false
+	for _, f := range findings {
+		switch f.Severity {
+		case scanner.SeverityCritical, scanner.SeverityHigh:
+			criticalOrHigh = true
+		case scanner.SeverityMedium:
+			medium = true
+		}
+	}
+	if criticalOrHigh {
+		return "fail"
+	}
+	if medium && reviewVerdict == "pass" {
+		return "warn"
+	}
+	return reviewVerdict
+}
+
+// scanCoverageDegraded converts analyzer skips/errors into degradation entries.
+func scanCoverageDegraded(skipped, errs map[string]string) []string {
+	var out []string
+	if len(skipped) > 0 {
+		out = append(out, "analyzers_skipped: "+joinMapKeys(skipped))
+	}
+	if len(errs) > 0 {
+		out = append(out, "analyzer_errors: "+joinMapKeys(errs))
+	}
+	return out
+}
+
+// joinMapKeys returns a deterministic comma-separated key list.
+func joinMapKeys(m map[string]string) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
+}
+
+// coverageEvidence turns degradation entries into a confidence signal so an
+// incomplete review can never score like a clean pass.
+func coverageEvidence(degraded []string) (confidence.Evidence, bool) {
+	if len(degraded) == 0 {
+		return confidence.Evidence{}, false
+	}
+	return confidence.Evidence{
+		Source:   "review_coverage",
+		Verdict:  "warn",
+		Severity: "high",
+		Detail:   "incomplete review coverage: " + strings.Join(degraded, "; "),
+		Weight:   1.0,
+	}, true
+}
+
 // buildSummary creates a human-readable summary of the review.
 func (szp *ShiftZeroPipeline) buildSummary(report *ReviewReport) string {
 	var sb strings.Builder
@@ -1124,7 +1316,7 @@ func (szp *ShiftZeroPipeline) buildSummary(report *ReviewReport) string {
 	}
 	sb.WriteString(fmt.Sprintf("Deterministic engine: %d findings (%d critical, %d high).\n", totalFindings, critical, high))
 
-	// Reviewer summary.
+	// Reviewer summary. An incomplete review must never read as a pass.
 	passCount, failCount, warnCount := 0, 0, 0
 	for _, r := range report.Reviewers {
 		switch r.Verdict {
@@ -1136,11 +1328,22 @@ func (szp *ShiftZeroPipeline) buildSummary(report *ReviewReport) string {
 			warnCount++
 		}
 	}
-	sb.WriteString(fmt.Sprintf("Reviewers: %d passed, %d failed, %d warnings.\n", passCount, failCount, warnCount))
+	if !report.Scanned {
+		sb.WriteString("Reviewers: NO VERDICT — no reviewer LLM returned a usable verdict. This review is INCOMPLETE and must NOT be treated as a pass.\n")
+	} else {
+		sb.WriteString(fmt.Sprintf("Reviewers: %d passed, %d failed, %d warnings (verdict: %s).\n", passCount, failCount, warnCount, report.Verdict))
+	}
+	if len(report.Degraded) > 0 {
+		sb.WriteString("DEGRADED: " + strings.Join(report.Degraded, "; ") + " — coverage incomplete, not a clean pass.\n")
+	}
 
 	// Confidence.
 	if report.Confidence != nil {
-		sb.WriteString(fmt.Sprintf("Confidence: %s (%.0f%%) — %s\n", report.Confidence.Grade, report.Confidence.Confidence*100, report.Confidence.Reason))
+		note := ""
+		if len(report.Degraded) > 0 {
+			note = " (coverage incomplete — not a pass)"
+		}
+		sb.WriteString(fmt.Sprintf("Confidence: %s (%.0f%%) — %s%s\n", report.Confidence.Grade, report.Confidence.Confidence*100, report.Confidence.Reason, note))
 	}
 
 	// Skills extracted.

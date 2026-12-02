@@ -24,10 +24,10 @@ func TestNewEngine_WithAnalyzers(t *testing.T) {
 	assert.Len(t, eng.analyzers, 2)
 }
 
-func TestDefaultEngine_ThreeAnalyzers(t *testing.T) {
+func TestDefaultEngine_SevenAnalyzers(t *testing.T) {
 	eng := DefaultEngine()
 	require.NotNil(t, eng)
-	assert.Len(t, eng.analyzers, 3)
+	assert.Len(t, eng.analyzers, 7)
 }
 
 func TestWithMinConfidence_Option(t *testing.T) {

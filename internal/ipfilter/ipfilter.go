@@ -140,39 +140,63 @@ func (f *Filter) IsAllowed(ip net.IP) bool {
 	return false
 }
 
-// ExtractClientIP extracts the real client IP from the request,
-// skipping trusted proxy headers. Safe for concurrent use.
+// ExtractClientIP extracts the real client IP from the request.
+//
+// Forwarding headers (X-Forwarded-For, X-Real-Ip) are honoured only when the
+// immediate peer — the IP in RemoteAddr — is a configured trusted proxy.
+// Otherwise any client could pick its own address with one header and walk
+// straight through the allow/deny lists. With no trusted proxies configured,
+// the headers are never trusted.
+//
+// Safe for concurrent use.
 func (f *Filter) ExtractClientIP(r *http.Request) net.IP {
+	peer := parseRemoteIP(r.RemoteAddr)
+
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 
-	// Check X-Forwarded-For first (if we trust proxies)
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
-		parts := strings.Split(xff, ",")
-		for _, part := range parts {
-			ip := net.ParseIP(strings.TrimSpace(part))
+	if peer != nil && len(f.trustedProxies) > 0 && f.isTrustedProxyLocked(peer) {
+		// Walk the chain right-to-left: the right-most untrusted entry is the
+		// closest address a trusted proxy actually observed. Left-most entries
+		// are client-controlled.
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				ip := net.ParseIP(strings.TrimSpace(parts[i]))
+				if ip != nil && !f.isTrustedProxyLocked(ip) {
+					return ip
+				}
+			}
+		}
+
+		// Check X-Real-Ip (same trust requirement as XFF)
+		if xri := r.Header.Get("X-Real-Ip"); xri != "" {
+			ip := net.ParseIP(strings.TrimSpace(xri))
 			if ip != nil && !f.isTrustedProxyLocked(ip) {
 				return ip
 			}
 		}
 	}
 
-	// Check X-Real-Ip
-	xri := r.Header.Get("X-Real-Ip")
-	if xri != "" {
-		ip := net.ParseIP(strings.TrimSpace(xri))
-		if ip != nil && !f.isTrustedProxyLocked(ip) {
-			return ip
-		}
+	// Untrusted peer (or no forwarding header): the connection address is the
+	// only address we can believe.
+	if peer != nil {
+		return peer
 	}
+	return net.ParseIP(r.RemoteAddr)
+}
 
-	// Fall back to RemoteAddr
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return net.ParseIP(r.RemoteAddr)
+// parseRemoteIP turns a RemoteAddr value into a net.IP. It accepts the
+// "host:port" form produced by net/http, a bare IP (some upstream middleware
+// strips the port), and bracketed IPv6 literals.
+func parseRemoteIP(remoteAddr string) net.IP {
+	if remoteAddr == "" {
+		return nil
 	}
-	return net.ParseIP(host)
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return net.ParseIP(strings.Trim(host, "[]"))
+	}
+	return net.ParseIP(strings.Trim(remoteAddr, "[]"))
 }
 
 // isTrustedProxyLocked checks if IP is a trusted proxy. Caller must hold f.mu.

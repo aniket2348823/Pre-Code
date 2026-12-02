@@ -9,23 +9,11 @@ CREATE EXTENSION IF NOT EXISTS "pg_trgm" WITH SCHEMA extensions;
 CREATE SCHEMA IF NOT EXISTS app_auth;
 
 -- ================================================================
--- SECTION 0: PURGE ALL UNUSED SECONDARY INDEXES & POLICIES FROM LIVE DB
+-- SECTION 0: RESET STALE POLICIES FROM PRIOR SCHEMA VERSIONS
 -- ================================================================
 
--- Drop all secondary idx_* indexes to clear all Supabase Linter Unused Index warnings
-DO $$
-DECLARE
-    idx RECORD;
-BEGIN
-    FOR idx IN 
-        SELECT indexname, tablename 
-        FROM pg_indexes 
-        WHERE schemaname = 'public' 
-          AND indexname LIKE 'idx_%'
-    LOOP
-        EXECUTE format('DROP INDEX IF EXISTS public.%I;', idx.indexname);
-    END LOOP;
-END $$;
+-- No index purge here: dropping every `idx_%` index destroyed valid
+-- application indexes. Indexes are now managed explicitly by migrations.
 
 -- Dynamically drop all existing policies on feature_flags, webhook_deliveries, webhook_endpoints
 DO $$

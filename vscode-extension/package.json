@@ -2,7 +2,7 @@
   "name": "vigilagent",
   "displayName": "VigilAgent — AI Code Verification",
   "description": "Verify AI-generated code with VigilAgent's dual-engine analysis. Parallel deterministic + LLM scanning with corroboration scoring.",
-  "version": "0.0.1",
+  "version": "0.0.3",
   "publisher": "vigilagent",
   "engines": {
     "vscode": "^1.100.0"
@@ -108,6 +108,11 @@
           "default": "http://localhost:9090",
           "description": "VigilAgent Secure AI Gateway URL — chat models and the /v1/responses scan-and-release pipeline"
         },
+        "vigilagent.customBaseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Base URL for a custom OpenAI-compatible LLM endpoint (e.g. a localhost server like freellmapi at http://127.0.0.1:31415/v1). Set by the Configure API Keys wizard when the Custom provider is selected. Plain HTTP is allowed only for localhost; use HTTPS for remote endpoints."
+        },
         "vigilagent.mcpBinaryPath": {
           "type": "string",
           "default": "",
@@ -166,6 +171,7 @@
     "lint": "eslint src --ext ts",
     "typecheck": "tsc --noEmit -p ./",
     "test": "vitest run",
+    "test:e2e": "npm run compile && node ./dist/e2e/runTest.js",
     "package": "vsce package",
     "publish:openvsx": "ovsx publish",
     "publish:marketplace": "vsce publish"

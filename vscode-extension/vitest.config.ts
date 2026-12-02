@@ -6,5 +6,13 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
     test: {
         include: ['src/**/*.test.ts'],
+        // EDH tests import the real `vscode` module and run via
+        // @vscode/test-electron (npm run test:e2e), never under vitest.
+        exclude: [
+            '**/node_modules/**',
+            '**/dist/**',
+            '**/.{idea,git,cache,output,temp}/**',
+            'src/e2e/**',
+        ],
     },
 });

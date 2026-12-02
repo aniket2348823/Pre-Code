@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -24,6 +25,14 @@ func telemetryCounter(status string) {
 
 // HITLDecision represents a human decision on a pending checkpoint.
 type HITLDecision string
+
+// HITL queue errors, exposed as sentinels for errors.Is.
+var (
+	ErrCheckpointTimeout  = errors.New("middleware: HITL checkpoint timed out")
+	ErrCheckpointNotFound = errors.New("middleware: HITL checkpoint not found")
+	ErrCheckpointDecided  = errors.New("middleware: HITL checkpoint already decided")
+	ErrNoHijacker         = errors.New("middleware: underlying ResponseWriter does not implement http.Hijacker")
+)
 
 const (
 	HITLApprove HITLDecision = "approve"
@@ -136,7 +145,7 @@ func (q *HITLQueue) Submit(ctx context.Context, entry *HITLCheckpointEntry) (*HI
 		return entry, nil
 	case <-timer.C:
 		q.markTimeout(entry.ID)
-		return nil, fmt.Errorf("HITL checkpoint %s timed out after %s", entry.ID, q.timeout)
+		return nil, fmt.Errorf("%w: checkpoint %s after %s", ErrCheckpointTimeout, entry.ID, q.timeout)
 	}
 }
 
@@ -146,13 +155,13 @@ func (q *HITLQueue) Decide(ctx context.Context, checkpointID string, decision HI
 	entry, exists := q.pending[checkpointID]
 	if !exists {
 		q.mu.Unlock()
-		return fmt.Errorf("checkpoint %s not found or already decided", checkpointID)
+		return fmt.Errorf("%w: %s", ErrCheckpointNotFound, checkpointID)
 	}
 
 	// Guard against double-decide race condition
 	if entry.Status != "pending" {
 		q.mu.Unlock()
-		return fmt.Errorf("checkpoint %s already decided with status: %s", checkpointID, entry.Status)
+		return fmt.Errorf("%w: %s (status %s)", ErrCheckpointDecided, checkpointID, entry.Status)
 	}
 
 	now := time.Now()

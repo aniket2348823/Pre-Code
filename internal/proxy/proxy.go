@@ -1,14 +1,18 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -19,7 +23,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/vigilagent/vigilagent/internal/auth"
 	"github.com/vigilagent/vigilagent/internal/llm"
+	"github.com/vigilagent/vigilagent/internal/security"
 	"github.com/vigilagent/vigilagent/internal/signing"
 )
 
@@ -46,6 +52,9 @@ type Config struct {
 	// TLS
 	TLSCertFile string
 	TLSKeyFile  string
+	// Redis URL for distributed response cache (e.g. "redis://localhost:6379").
+	// Empty falls back to in-memory cache.
+	RedisURL string
 	// Per-provider keys (used when no BYOK header is present)
 	OpenAIKey     string
 	AnthropicKey  string
@@ -56,6 +65,12 @@ type Config struct {
 	CohereKey     string
 	OpenRouterKey string
 	DeepSeekKey   string
+	// Custom OpenAI-compatible endpoint (optional). Used for generation and
+	// the dual-engine LLM analysis. Env vars VIGILAGENT_LLM_CUSTOM_* are an
+	// accepted fallback when these fields are unset.
+	CustomKey     string
+	CustomBaseURL string
+	CustomModel   string
 }
 
 // ProxyServer is the VigilAgent LLM Interceptor Gateway.
@@ -72,8 +87,8 @@ type ProxyServer struct {
 	usageByKey map[string]*KeyUsage
 	// Allowed API keys for proxy auth (nil = auth disabled)
 	allowedKeys map[string]struct{}
-	// Shared response cache for all requests
-	sharedCache *llm.InMemoryCache
+	// Shared response cache for all requests (InMemoryCache or RedisCache)
+	sharedCache llm.ResponseCache
 	// Signed provenance/audit records for scan decisions (bounded in-memory ring).
 	provenance       *provenanceStore
 	provenanceSecret string
@@ -91,15 +106,34 @@ type KeyUsage struct {
 	ErrorCount   uint64  `json:"error_count"`
 }
 
+// usageKeyID returns a stable, one-way identifier for a proxy API key. The raw
+// key is never used as a usage map key and never returned by /v1/usage; only
+// this truncated, peppered HMAC-SHA256 digest is exposed. auth.SHA256Hash's
+// server-side pepper prevents dictionary attacks on low-entropy keys.
+func usageKeyID(apiKey string) string {
+	digest := auth.SHA256Hash(apiKey)
+	if len(digest) > 16 {
+		return digest[:16]
+	}
+	return digest
+}
+
 // NewServer creates a new proxy server with all routes.
 func NewServer(cfg Config) *ProxyServer {
+	var cache llm.ResponseCache
+	if cfg.RedisURL != "" {
+		// Redis-backed cache for multi-instance deployments
+		cache = newRedisCacheAdapter(cfg.RedisURL, 5*time.Minute)
+	} else {
+		cache = llm.NewInMemoryCache(5 * time.Minute)
+	}
 	s := &ProxyServer{
 		cfg:         cfg,
 		router:      chi.NewRouter(),
 		client:      &http.Client{Timeout: 120 * time.Second},
 		usageByKey:  make(map[string]*KeyUsage),
 		allowedKeys: resolveAllowedKeys(cfg),
-		sharedCache: llm.NewInMemoryCache(5 * time.Minute), provenance: newProvenanceStore(1000),
+		sharedCache: cache, provenance: newProvenanceStore(1000),
 		provenanceSecret: resolveProvenanceSecret(cfg),
 		decisionCount:    make(map[string]uint64),
 	}
@@ -161,6 +195,9 @@ func (s *ProxyServer) setupMiddleware() {
 	// every request is rejected rather than opening an unauthenticated proxy
 	// that would burn the operator's provider keys.
 	s.router.Use(s.authMiddleware)
+	// Credential leak detection: scan responses for leaked secrets/API keys
+	// and redact them before they reach the client.
+	s.router.Use(security.CredentialLeakMiddleware(security.NewCredentialScanner()))
 }
 
 // authMiddleware validates the proxy's own API key via X-API-Key or Authorization header.
@@ -367,7 +404,8 @@ func (s *ProxyServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleUsage returns per-key usage breakdown.
+// handleUsage returns per-key usage breakdown. Map keys are one-way usageKeyID
+// digests, never raw API keys; only safe identifiers leave this endpoint.
 func (s *ProxyServer) handleUsage(w http.ResponseWriter, r *http.Request) {
 	s.usageMu.RLock()
 	keys := make(map[string]*KeyUsage, len(s.usageByKey))
@@ -505,6 +543,33 @@ func (s *ProxyServer) handleProxyRequest(w http.ResponseWriter, r *http.Request,
 	llmProvider := r.Header.Get("X-LLM-Provider")     // optional hint
 	llmModel := r.Header.Get("X-LLM-Model")           // optional override
 	analysisMode := r.Header.Get("X-VigilAgent-Mode") // passthrough | scan | verify | auto
+	baseURLHeader := strings.TrimSpace(r.Header.Get("X-LLM-Base-URL"))
+
+	// X-LLM-Base-URL is honoured ONLY for the custom OpenAI-compatible
+	// provider. A remote http:// URL is rejected; https:// or loopback http://
+	// is accepted. It can never redirect a named vendor provider.
+	customKeyCfg, customBaseURLCfg, customModelCfg := customEndpointSettings(s.cfg)
+	customRequested := strings.EqualFold(llmProvider, "custom") ||
+		(llmKey == "" && customKeyCfg != "" && customBaseURLCfg != "")
+	baseURLOverride := ""
+	if baseURLHeader != "" {
+		if !customRequested {
+			slog.Warn("ignoring X-LLM-Base-URL for non-custom provider")
+		} else if err := llm.ValidateCustomBaseURL(baseURLHeader); err != nil {
+			http.Error(w, `{"error":"invalid X-LLM-Base-URL: use https:// for remote hosts or http:// for localhost"}`, http.StatusBadRequest)
+			return
+		} else {
+			// URL-encode the path and query components to handle special characters
+			// in passwords (e.g., @, #, %, etc.)
+			parsed, err := url.Parse(baseURLHeader)
+			if err != nil {
+				http.Error(w, `{"error":"invalid X-LLM-Base-URL: `+err.Error()+`"}`, http.StatusBadRequest)
+				return
+			}
+			// Re-encode to ensure special characters are properly escaped
+			baseURLOverride = strings.TrimRight(parsed.String(), "/")
+		}
+	}
 
 	if llmModel != "" {
 		req.Model = llmModel
@@ -523,17 +588,18 @@ func (s *ProxyServer) handleProxyRequest(w http.ResponseWriter, r *http.Request,
 	}
 
 	// Build per-request ModelRouter with BYOK if provided, else use backend keys
-	modelRouter := s.buildRouter(llmKey, llmProvider)
+	modelRouter := s.buildRouterWithBaseURL(llmKey, llmProvider, baseURLOverride)
 
-	// BYOK: inject the requested model into the PriceTable so routing works
-	// Must copy existing table first — SetPrices replaces, not merges
-	// Inject the requested model into the PriceTable so routing works
-	// Must copy existing table first — SetPrices replaces, not merges
+	// Inject the requested model into the PriceTable so routing works.
+	// Must copy existing table first — SetPrices replaces, not merges.
 	if req.Model != "" {
 		priceTableMu.Lock()
 		providerID := resolveProviderID(llmKey, llmProvider)
 		if llmKey == "" {
 			providerID = inferProviderFromModel(req.Model, s.cfg)
+		}
+		if customRequested && (req.Model == customModelCfg || strings.EqualFold(llmProvider, "custom")) {
+			providerID = llm.ProviderCustom
 		}
 		existing := llm.AllPrices()
 		existing[req.Model] = llm.ModelInfo{
@@ -596,16 +662,23 @@ func (s *ProxyServer) handleProxyRequest(w http.ResponseWriter, r *http.Request,
 	// (observe | balanced | strict) — see ComputePolicy.
 	var analysisOutcome *AnalysisOutcome
 	var analyzedFindings []Finding
+	var scannersDegraded bool
 	if mode != ModePassthrough {
-		outcome, findings, summary, _ := s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, content)
-		if outcome != nil {
-			outcome.Policy = ComputePolicy(*outcome, mode)
-			analysisOutcome = outcome
+		outcome, findings, summary, degraded := s.analyzeAndVerdict(r.Context(), modelRouter, llmKey, content)
+		scannersDegraded = degraded
+		if outcome == nil {
+			// No parseable code block: only a trivial body may be certified
+			// clean. Anything else is reported unscanned and fails closed
+			// under strict/balanced policy.
+			outcome = unscannedOutcome(content)
+		} else {
 			analyzedFindings = findings
 			if summary != "" {
 				resp.Content += "\n\n" + summary
 			}
 		}
+		outcome.Policy = ComputePolicy(*outcome, mode)
+		analysisOutcome = outcome
 	}
 
 	// ── Policy enforcement ──
@@ -616,27 +689,39 @@ func (s *ProxyServer) handleProxyRequest(w http.ResponseWriter, r *http.Request,
 	var provenanceSig string
 	if analysisOutcome != nil {
 		s.recordDecision(analysisOutcome.Verdict, analysisOutcome.Policy)
-		provenanceRec, provenanceSig = s.recordProvenance(r, resp.Provider, resp.Model, analysisOutcome.Policy, mode, content, "")
-		analysisOutcome.ScanID = provenanceRec.ScanID
+		if analysisOutcome.Scanned {
+			provenanceRec, provenanceSig = s.recordProvenance(r, resp.Provider, resp.Model, analysisOutcome.Policy, mode, content, "")
+			analysisOutcome.ScanID = provenanceRec.ScanID
+		}
 
 		release, status, reason := enforcePolicy(analysisOutcome.Policy, mode)
 		if !release {
 			// Strict mode: no output is released until the scan policy allows it.
 			applyAnalysisHeaders(w, *analysisOutcome)
 			w.Header().Set("X-VigilAgent-Policy", string(analysisOutcome.Policy))
-			w.Header().Set("X-VigilAgent-Scan-ID", provenanceRec.ScanID)
+			if provenanceRec.ScanID != "" {
+				w.Header().Set("X-VigilAgent-Scan-ID", provenanceRec.ScanID)
+			}
+			if analysisOutcome.ScannersUnavailable || scannersDegraded {
+				w.Header().Set("X-VigilAgent-Scanners-Unavailable", "true")
+			}
+			w.Header().Set("X-VigilAgent-Scanned", strconv.FormatBool(analysisOutcome.Scanned))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error":      reason,
-				"decision":   analysisOutcome.Policy,
-				"verdict":    analysisOutcome.Verdict,
-				"grade":      analysisOutcome.Grade,
-				"score":      analysisOutcome.Score,
-				"scan_id":    provenanceRec.ScanID,
-				"findings":   analyzedFindings,
-				"provenance": map[string]interface{}{"record": provenanceRec, "signature": provenanceSig},
-			})
+			blockedBody := map[string]interface{}{
+				"error":    reason,
+				"decision": analysisOutcome.Policy,
+				"verdict":  analysisOutcome.Verdict,
+				"grade":    analysisOutcome.Grade,
+				"score":    analysisOutcome.Score,
+				"scan_id":  provenanceRec.ScanID,
+				"scanned":  analysisOutcome.Scanned,
+				"findings": findingsForReport(analyzedFindings),
+			}
+			if provenanceRec.ScanID != "" {
+				blockedBody["provenance"] = map[string]interface{}{"record": provenanceRec, "signature": provenanceSig}
+			}
+			json.NewEncoder(w).Encode(blockedBody)
 			return
 		}
 		if analysisOutcome.Policy == PolicyHoldForReview && mode == ModeBalanced {
@@ -680,7 +765,10 @@ func (s *ProxyServer) handleProxyRequest(w http.ResponseWriter, r *http.Request,
 	if analysisOutcome != nil {
 		applyAnalysisHeaders(w, *analysisOutcome)
 		w.Header().Set("X-VigilAgent-Policy", string(analysisOutcome.Policy))
-		oResp["vigilagent"] = *analysisOutcome
+		if scannersDegraded {
+			w.Header().Set("X-VigilAgent-Scanners-Unavailable", "true")
+		}
+		oResp["vigilagent"] = vigilagentBlock(analysisOutcome, analyzedFindings)
 	}
 	if designFindings != nil {
 		oResp["design_gate"] = map[string]interface{}{
@@ -691,8 +779,9 @@ func (s *ProxyServer) handleProxyRequest(w http.ResponseWriter, r *http.Request,
 	}
 	if provenanceRec.ScanID != "" {
 		w.Header().Set("X-VigilAgent-Scan-ID", provenanceRec.ScanID)
-		w.Header().Set("X-VigilAgent-Provenance", signing.ProvenanceVerified)
+		// Only a record we actually signed may be advertised as verified.
 		if provenanceSig != "" {
+			w.Header().Set("X-VigilAgent-Provenance", provenanceRec.ProvenanceStatus)
 			w.Header().Set("X-VigilAgent-Provenance-Signature", provenanceSig)
 		}
 		oResp["provenance"] = map[string]interface{}{"record": provenanceRec, "signature": provenanceSig}
@@ -708,13 +797,14 @@ func (s *ProxyServer) handleProxyRequest(w http.ResponseWriter, r *http.Request,
 // blocks or alters traffic — the client (extension, MCP, curl) decides
 // whether and how to enforce it.
 type AnalysisOutcome struct {
-	Verdict             string         `json:"verdict"`        // pass | warn | block
+	Verdict             string         `json:"verdict"`        // pass | warn | block | unscanned
 	Grade               string         `json:"grade"`          // A-F
 	Score               int            `json:"score"`          // 0-100
 	FindingsCount       int            `json:"findings_count"` // merged findings
 	Corroborated        int            `json:"corroborated"`   // found by both engines
 	Policy              PolicyDecision `json:"policy,omitempty"`
-	ScanID              string         `json:"scan_id,omitempty"`
+	ScanID              string         `json:"scan_id"`
+	Scanned             bool           `json:"scanned"`
 	ScannersUnavailable bool           `json:"scanners_unavailable,omitempty"`
 }
 
@@ -734,7 +824,7 @@ func ComputeVerdict(findings []Finding) AnalysisOutcome {
 		case "medium":
 			hasMedium = true
 		}
-		if strings.Contains(f.RuleID, "+llm") {
+		if findingCorroborated(f) {
 			corroborated++
 		}
 	}
@@ -751,6 +841,7 @@ func ComputeVerdict(findings []Finding) AnalysisOutcome {
 		Score:         score,
 		FindingsCount: len(findings),
 		Corroborated:  corroborated,
+		Scanned:       true,
 	}
 }
 
@@ -761,6 +852,63 @@ func applyAnalysisHeaders(w http.ResponseWriter, o AnalysisOutcome) {
 	w.Header().Set("X-VigilAgent-Score", strconv.Itoa(o.Score))
 	w.Header().Set("X-VigilAgent-Findings", strconv.Itoa(o.FindingsCount))
 	w.Header().Set("X-VigilAgent-Corroborated", strconv.Itoa(o.Corroborated))
+	w.Header().Set("X-VigilAgent-Scanned", strconv.FormatBool(o.Scanned))
+	if o.ScannersUnavailable {
+		w.Header().Set("X-VigilAgent-Scanners-Unavailable", "true")
+	}
+}
+
+// maxReportedFindingMessage caps the finding message carried in response
+// metadata so a hostile/verbose scanner cannot bloat the payload.
+const maxReportedFindingMessage = 200
+
+// findingsForReport projects the merged findings to the shape clients receive:
+// {rule_id, engine, severity, line, message}. A blocked client must be able to
+// see why, so this is the exact merged list the decision was made from.
+func findingsForReport(findings []Finding) []map[string]interface{} {
+	out := make([]map[string]interface{}, 0, len(findings))
+	for _, f := range findings {
+		msg := f.Message
+		if r := []rune(msg); len(r) > maxReportedFindingMessage {
+			msg = string(r[:maxReportedFindingMessage])
+		}
+		out = append(out, map[string]interface{}{
+			"rule_id":  f.RuleID,
+			"engine":   f.Engine,
+			"severity": f.Severity,
+			"line":     f.Line,
+			"message":  msg,
+		})
+	}
+	return out
+}
+
+// vigilagentBlock builds the "vigilagent" response metadata object. Findings
+// are always included; when no analysis ran the block carries scan_id "",
+// scanned false and verdict "unscanned" so a client never mistakes an
+// unanalyzed answer for a clean one.
+func vigilagentBlock(o *AnalysisOutcome, findings []Finding) map[string]interface{} {
+	block := map[string]interface{}{"findings": findingsForReport(findings)}
+	if o == nil {
+		block["verdict"] = "unscanned"
+		block["scan_id"] = ""
+		block["scanned"] = false
+		return block
+	}
+	block["verdict"] = o.Verdict
+	block["grade"] = o.Grade
+	block["score"] = o.Score
+	block["findings_count"] = o.FindingsCount
+	block["corroborated"] = o.Corroborated
+	block["scan_id"] = o.ScanID
+	block["scanned"] = o.Scanned
+	if o.Policy != "" {
+		block["policy"] = string(o.Policy)
+	}
+	if o.ScannersUnavailable {
+		block["scanners_unavailable"] = true
+	}
+	return block
 }
 
 // buildTask creates an llm.Task from the request body.
@@ -792,24 +940,93 @@ func (s *ProxyServer) buildTask(ctx context.Context, bodyBytes []byte, model str
 	}
 }
 
+// customEndpointSettings resolves the custom OpenAI-compatible endpoint.
+// Config fields win; VIGILAGENT_LLM_CUSTOM_* env vars are the fallback so the
+// gateway shares configuration with the API server without extra wiring.
+func customEndpointSettings(cfg Config) (key, baseURL, model string) {
+	key = cfg.CustomKey
+	baseURL = cfg.CustomBaseURL
+	model = cfg.CustomModel
+	if key == "" {
+		key = os.Getenv("VIGILAGENT_LLM_CUSTOM_KEY")
+	}
+	if baseURL == "" {
+		baseURL = os.Getenv("VIGILAGENT_LLM_CUSTOM_BASE_URL")
+	}
+	if model == "" {
+		model = os.Getenv("VIGILAGENT_LLM_CUSTOM_MODEL")
+	}
+	if model == "" {
+		model = llm.DefaultCustomModel
+	}
+	return key, baseURL, model
+}
+
 // buildRouter creates a ModelRouter for the current request.
-// If llmKey is provided (BYOK), it creates an ephemeral router with that key
-// and injects the requested model into the PriceTable so routing works.
+// If llmKey is provided (BYOK), it creates an ephemeral router with that key.
 // Otherwise, it creates a router with all configured backend keys.
 // Wires cache and budget guard when available.
 func (s *ProxyServer) buildRouter(llmKey, hintProvider string) *llm.ModelRouter {
+	return s.buildRouterWithBaseURL(llmKey, hintProvider, "")
+}
+
+// buildRouterWithBaseURL is buildRouter with an optional per-request custom
+// endpoint override (the X-LLM-Base-URL header). The override is applied only
+// to the "custom" provider — never to a named vendor provider.
+func (s *ProxyServer) buildRouterWithBaseURL(llmKey, hintProvider, baseURLOverride string) *llm.ModelRouter {
+	customKey, customBaseURL, customModel := customEndpointSettings(s.cfg)
+	if baseURLOverride != "" {
+		if err := llm.ValidateCustomBaseURL(baseURLOverride); err != nil {
+			slog.Warn("rejected custom base URL override", "error", err)
+		} else {
+			customBaseURL = strings.TrimRight(baseURLOverride, "/")
+			// A header-only custom endpoint still needs a credential.
+			if customKey == "" {
+				customKey = llmKey
+			}
+		}
+	}
+	customEnabled := customKey != "" && customBaseURL != ""
+	if customEnabled {
+		// Register before NewModelRouter snapshots AllPrices().
+		llm.RegisterCustomModel(customModel)
+	}
+
+	defaultModel := "gpt-4o-mini"
+	if customEnabled {
+		// Pin the dual-engine analysis pass (which carries no TargetModel) to
+		// the configured local endpoint when it is available.
+		defaultModel = customModel
+	}
 	router := llm.NewModelRouter(&llm.RouterConfig{
-		DefaultModel:        "gpt-4o-mini",
+		DefaultModel:        defaultModel,
 		BudgetPerTask:       10.00,
 		DefaultOutputTokens: 4096,
 	})
 
 	// Wire shared response cache
 	router.SetCache(s.sharedCache)
+	// The cache is shared across requests and keys: without a namespace a
+	// BYOK user can be served a completion paid for by another user's key.
+	router.SetCacheNamespace(llm.CacheNamespaceForKey(llmKey))
 
 	if llmKey != "" {
+		// BYOK: custom endpoint uses the user's key and the requested URL.
+		if strings.EqualFold(hintProvider, "custom") && customBaseURL != "" {
+			router.RegisterProvider(string(llm.ProviderCustom), llm.NewOpenAIWithBaseURL(llmKey, customBaseURL))
+			return router
+		}
 		// BYOK: create a single provider from the user's key
 		providerID := resolveProviderID(llmKey, hintProvider)
+		if providerID == llm.ProviderCustom {
+			// Auto-detected from a "custom-" key prefix: never fall through to
+			// createProvider's OpenAI default (that would send the key upstream).
+			if customBaseURL == "" {
+				customBaseURL = llm.DefaultCustomBaseURL
+			}
+			router.RegisterProvider(string(llm.ProviderCustom), llm.NewOpenAIWithBaseURL(llmKey, customBaseURL))
+			return router
+		}
 		p, err := createProvider(providerID, llmKey)
 		if err != nil {
 			slog.Error("failed to create provider", "provider", providerID, "error", err)
@@ -849,12 +1066,20 @@ func (s *ProxyServer) buildRouter(llmKey, hintProvider string) *llm.ModelRouter 
 	if s.cfg.DeepSeekKey != "" {
 		router.RegisterProvider("deepseek", llm.NewDeepSeek(s.cfg.DeepSeekKey))
 	}
+	if customEnabled {
+		router.RegisterProvider(string(llm.ProviderCustom), llm.NewOpenAIWithBaseURL(customKey, customBaseURL))
+		slog.Info("registered custom OpenAI-compatible provider", "base_url", customBaseURL)
+	}
 
 	return router
 }
 
 // inferProviderFromModel determines the provider from the model name and available keys.
 func inferProviderFromModel(model string, cfg Config) llm.ProviderID {
+	customKey, customBaseURL, customModel := customEndpointSettings(cfg)
+	if customKey != "" && customBaseURL != "" && model == customModel {
+		return llm.ProviderCustom
+	}
 	if cfg.OpenRouterKey != "" && (strings.Contains(model, "/") || strings.HasSuffix(model, ":free")) {
 		return llm.ProviderOpenRouter
 	}
@@ -974,6 +1199,12 @@ func buildProviderConfig(id llm.ProviderID, model, apiKey string) *ProviderConfi
 		return &ProviderConfig{Name: "openrouter", BaseURL: "https://openrouter.ai", APIKey: apiKey}
 	case llm.ProviderDeepSeek:
 		return &ProviderConfig{Name: "deepseek", BaseURL: "https://api.deepseek.com", APIKey: apiKey}
+	case llm.ProviderCustom:
+		_, baseURL, _ := customEndpointSettings(Config{})
+		if baseURL == "" {
+			baseURL = llm.DefaultCustomBaseURL
+		}
+		return &ProviderConfig{Name: "custom", BaseURL: strings.TrimRight(baseURL, "/"), APIKey: apiKey}
 	default:
 		return &ProviderConfig{Name: "openai", BaseURL: "https://api.openai.com", APIKey: apiKey}
 	}
@@ -983,17 +1214,19 @@ func formatFloat(f float64) string {
 	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", f), "0"), ".")
 }
 
-// recordUsage tracks per-key usage metrics.
+// recordUsage tracks per-key usage metrics, keyed by a one-way digest so the
+// raw credential is never retained in usage state or exposed by /v1/usage.
 func (s *ProxyServer) recordUsage(apiKey string, cost float64, tokens int, err bool) {
 	if apiKey == "" {
 		return
 	}
+	id := usageKeyID(apiKey)
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
-	usage, ok := s.usageByKey[apiKey]
+	usage, ok := s.usageByKey[id]
 	if !ok {
 		usage = &KeyUsage{}
-		s.usageByKey[apiKey] = usage
+		s.usageByKey[id] = usage
 	}
 	usage.RequestCount++
 	usage.TotalCost += cost
@@ -1012,11 +1245,12 @@ func getAPIKey(ctx context.Context) string {
 	return ""
 }
 
-// usageCount returns the recorded request count for a key.
+// usageCount returns the recorded request count for a key (quota lookups use
+// the same digest as recordUsage so counts stay accurate).
 func (s *ProxyServer) usageCount(apiKey string) uint64 {
 	s.usageMu.RLock()
 	defer s.usageMu.RUnlock()
-	if u, ok := s.usageByKey[apiKey]; ok {
+	if u, ok := s.usageByKey[usageKeyID(apiKey)]; ok {
 		return u.RequestCount
 	}
 	return 0
@@ -1172,11 +1406,15 @@ const (
 //	strict:   pass→allow, warn→require_acknowledgement, block→block (nothing
 //	          released; a warning is only released with an explicit
 //	          acknowledgement in the client), scanners down→scanner_unavailable
+//
+// A body the scanner could not analyze ("unscanned": non-trivial content with
+// no parseable code block) never maps to allow outside observe — an unanalyzed
+// answer must not be certified as clean.
 func ComputePolicy(o AnalysisOutcome, mode EnforcementMode) PolicyDecision {
 	if mode == ModePassthrough {
 		return PolicyAllow
 	}
-	if o.ScannersUnavailable && mode == ModeStrict {
+	if (o.ScannersUnavailable || o.Verdict == "unscanned") && mode == ModeStrict {
 		// Fail closed: no output is released when the scanners could not run.
 		return PolicyScannerUnavailable
 	}
@@ -1191,6 +1429,10 @@ func ComputePolicy(o AnalysisOutcome, mode EnforcementMode) PolicyDecision {
 			return PolicyRequireAck
 		}
 		return PolicyAllowWithNotice
+	case "unscanned":
+		// Balanced: hold the (unanalyzable) content for human review rather
+		// than releasing it as if it were clean.
+		return PolicyHoldForReview
 	default:
 		return PolicyAllow
 	}
@@ -1227,9 +1469,11 @@ func redactCodeBlocks(content string) string {
 // analyzeAndVerdict runs dual-engine analysis on all code blocks in content and
 // returns the merged advisory outcome, the findings, a summary (empty when
 // nothing was found), and whether the LLM scanner degraded. outcome is nil when
-// there is no code to analyze. When the LLM engine fails on every block AND no
-// deterministic evidence exists, the outcome is marked scanners-unavailable so
-// strict mode can fail closed.
+// there is no analyzable code block. When any block's LLM engine failed and
+// nothing was corroborated by both engines, the outcome is marked
+// scanners-unavailable so strict mode can fail closed. The findings returned
+// are exactly the merged list (deduplicated, confidence-labelled) that callers
+// must carry into the response.
 func (s *ProxyServer) analyzeAndVerdict(ctx context.Context, modelRouter *llm.ModelRouter, llmKey, content string) (*AnalysisOutcome, []Finding, string, bool) {
 	blocks := ExtractCodeBlocks(content)
 	if len(blocks) == 0 {
@@ -1271,14 +1515,56 @@ func (s *ProxyServer) analyzeAndVerdict(ctx context.Context, modelRouter *llm.Mo
 
 	unique := DeduplicateFindings(allFindings)
 	outcome := ComputeVerdict(unique)
-	if llmErrCount >= len(blocks) && len(unique) == 0 {
+	outcome.Scanned = true
+	// Degraded: the LLM engine failed for at least one block. Without any
+	// corroboration from both engines there is no second opinion on this
+	// output, so the verdict cannot be certified — mark it unavailable.
+	degraded := llmErrCount > 0
+	if degraded && outcome.Corroborated == 0 {
 		outcome.ScannersUnavailable = true
 	}
 	summary := ""
 	if len(unique) > 0 {
 		summary = BuildSummary(unique, outcome.Score, outcome.Grade, outcome.Corroborated)
 	}
-	return &outcome, unique, summary, llmErrCount > 0
+	return &outcome, unique, summary, degraded
+}
+
+// minNonTrivialContentLen is the length below which a response body carries no
+// meaningful code surface and can be treated as trivially clean.
+const minNonTrivialContentLen = 40
+
+// codeishRe matches tokens that only appear in prose when the author is
+// actually writing code (raw code without fences, shell one-liners, SQL, …).
+var codeishRe = regexp.MustCompile(`(?m)(\{\s*$|\}\s*$|;\s*$|=>|->|::|\)\s*\{|^\s*(func|def|class|import|package|const|var|let|fn|use|#include|SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|curl|sudo|mkdir|ssh|npm|pip|go run|docker)\b)`)
+
+// hasCodeishContent reports whether content contains anything that could be
+// code (fenced or raw). Prose without these signals carries no code risk.
+func hasCodeishContent(content string) bool {
+	if len(ExtractCodeBlocks(content)) > 0 {
+		return true
+	}
+	if strings.Contains(content, "`") {
+		return true
+	}
+	return codeishRe.MatchString(content)
+}
+
+// isTrivialContent reports whether a response body is too small or too
+// code-free to be worth scanning.
+func isTrivialContent(content string) bool {
+	return len(strings.TrimSpace(content)) < minNonTrivialContentLen || !hasCodeishContent(content)
+}
+
+// unscannedOutcome is the verdict emitted when no analysis ran for a response
+// body. A genuinely trivial body keeps the allow decision; anything else is
+// reported as "unscanned" so a client never mistakes "not analyzed" for
+// "analyzed and clean".
+func unscannedOutcome(content string) *AnalysisOutcome {
+	if isTrivialContent(content) {
+		return &AnalysisOutcome{Verdict: "pass", Grade: "A", Score: 100, Scanned: false}
+	}
+	return &AnalysisOutcome{Verdict: "unscanned", ScanID: "", Scanned: false}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1347,6 +1633,11 @@ func newScanID(s *ProxyServer) string {
 	return fmt.Sprintf("scan_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&s.reqCount, 1))
 }
 
+// provenanceUnsigned is the reported status of a provenance record whose
+// signature could not be produced. Only signed records may be advertised as
+// verified.
+const provenanceUnsigned = "unsigned"
+
 // recordProvenance creates, signs, and stores the signed provenance record for
 // an analyzed response. The record anchors the exact scanned output (content
 // hash) and the policy decision, so any later tamper invalidates it. When
@@ -1373,6 +1664,11 @@ func (s *ProxyServer) recordProvenance(r *http.Request, provider, model string, 
 	if err != nil {
 		slog.Warn("provenance signing failed", "error", err)
 		sig = ""
+	}
+	// Never claim "verified" for a record we could not sign: an unsigned
+	// record is reported as such, and callers omit the provenance header.
+	if sig == "" {
+		rec.ProvenanceStatus = provenanceUnsigned
 	}
 	if s.provenance != nil {
 		s.provenance.put(rec, sig)
@@ -1664,4 +1960,118 @@ func parseResponsesInput(input json.RawMessage) ([]llm.Message, error) {
 		out[i] = llm.Message{Role: m.Role, Content: m.Content}
 	}
 	return out, nil
+}
+
+// newRedisCacheAdapter creates an llm.ResponseCache backed by a Redis URL.
+// Uses a lightweight net.Conn-based Redis client to avoid a hard go-redis
+// dependency in the proxy package. Falls back to in-memory on connection error.
+func newRedisCacheAdapter(redisURL string, ttl time.Duration) llm.ResponseCache {
+	// Try to connect; if Redis is unavailable, fall back gracefully
+	conn, err := redisDial(redisURL)
+	if err != nil {
+		slog.Warn("redis unavailable, falling back to in-memory cache", "url", redactURL(redisURL), "error", err)
+		return llm.NewInMemoryCache(ttl)
+	}
+	_ = conn
+	// Use the llm.NewRedisCache with connection wrappers
+	return llm.NewRedisCache(
+		"vigil:cache:", ttl,
+		func(ctx context.Context, key string) (string, error) {
+			return redisGet(ctx, redisURL, key)
+		},
+		func(ctx context.Context, key string, value interface{}, exp time.Duration) error {
+			return redisSet(ctx, redisURL, key, value, exp)
+		},
+	)
+}
+
+func redactURL(raw string) string {
+	if idx := strings.Index(raw, "@"); idx > 0 {
+		return "redis://***@" + raw[idx+1:]
+	}
+	return raw
+}
+
+// ─── Minimal Redis RESP protocol client (no external dependency) ─────────
+
+func redisDial(redisURL string) (net.Conn, error) {
+	host := "localhost:6379"
+	if strings.HasPrefix(redisURL, "redis://") {
+		h := strings.TrimPrefix(redisURL, "redis://")
+		if idx := strings.Index(h, "/"); idx > 0 {
+			h = h[:idx]
+		}
+		if h != "" {
+			host = h
+		}
+	}
+	return net.DialTimeout("tcp", host, 2*time.Second)
+}
+
+func redisCmd(ctx context.Context, redisURL string, args ...interface{}) (string, error) {
+	conn, err := redisDial(redisURL)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Build RESP command: *<numargs>\r\n$<len>\r\n<arg>\r\n...
+	var buf bytes.Buffer
+	buf.WriteString(fmt.Sprintf("*%d\r\n", len(args)))
+	for _, a := range args {
+		s := fmt.Sprintf("%v", a)
+		buf.WriteString(fmt.Sprintf("$%d\r\n%s\r\n", len(s), s))
+	}
+	if _, err := conn.Write(buf.Bytes()); err != nil {
+		return "", err
+	}
+
+	// Read RESP response
+	reader := bufio.NewReader(conn)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if len(line) == 0 {
+		return "", fmt.Errorf("empty redis response")
+	}
+	switch line[0] {
+	case '+': // Simple string
+		return line[1:], nil
+	case '-': // Error
+		return "", fmt.Errorf("redis error: %s", line[1:])
+	case ':': // Integer
+		return line[1:], nil
+	case '$': // Bulk string
+		n := 0
+		fmt.Sscanf(line[1:], "%d", &n)
+		if n < 0 {
+			return "", nil // nil bulk string
+		}
+		data := make([]byte, n+2) // +2 for \r\n
+		if _, err := io.ReadFull(reader, data); err != nil {
+			return "", err
+		}
+		return string(data[:n]), nil
+	case '*': // Array
+		return line[1:], nil
+	default:
+		return line, nil
+	}
+}
+
+func redisGet(ctx context.Context, redisURL, key string) (string, error) {
+	return redisCmd(ctx, redisURL, "GET", key)
+}
+
+func redisSet(ctx context.Context, redisURL, key string, value interface{}, exp time.Duration) error {
+	s := fmt.Sprintf("%v", value)
+	if exp > 0 {
+		_, err := redisCmd(ctx, redisURL, "SETEX", key, int(exp.Seconds()), s)
+		return err
+	}
+	_, err := redisCmd(ctx, redisURL, "SET", key, s)
+	return err
 }

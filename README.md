@@ -405,15 +405,15 @@ cp .env.example .env
 
 ### Key Configuration Groups
 
-| Group       | Variables                                              | Description                           |
-|-------------|--------------------------------------------------------|---------------------------------------|
-| Server      | `PORT`, `ENV`, `BASE_URL`, `RATE_LIMIT_PER_MIN`       | Server binding and rate limits        |
-| Database    | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DB_NAME` | PostgreSQL connection                 |
-| Auth        | `JWT_SECRET`, `JWT_EXPIRATION`, `API_KEY_PREFIX`       | Authentication settings               |
-| LLM         | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`| Provider API keys                     |
-| Redis       | `REDIS_URL`                                            | Cache and rate limit store            |
-| NATS        | `NATS_URL`                                             | Message queue connection              |
-| Observability| `LOG_LEVEL`, `LOG_FORMAT`                             | Logging configuration                 |
+| Group       | Variables                                                                                                                       | Description                           |
+|-------------|---------------------------------------------------------------------------------------------------------------------------------|---------------------------------------|
+| Server      | `VIGILAGENT_SERVER_PORT`, `VIGILAGENT_SERVER_ENV`, `VIGILAGENT_SERVER_BASE_URL`, `VIGILAGENT_SERVER_RATE_LIMIT_PER_MIN`            | Server binding and rate limits        |
+| Database    | `VIGILAGENT_DATABASE_HOST`, `VIGILAGENT_DATABASE_PORT`, `VIGILAGENT_DATABASE_USER`, `VIGILAGENT_DATABASE_PASSWORD`, `VIGILAGENT_DATABASE_NAME` | PostgreSQL connection    |
+| Auth        | `VIGILAGENT_AUTH_JWT_SECRET`, `VIGILAGENT_AUTH_JWT_EXPIRATION`, `VIGILAGENT_AUTH_API_KEY_PREFIX`                                 | Authentication settings               |
+| LLM         | `VIGILAGENT_LLM_OPENAI_KEY`, `VIGILAGENT_LLM_ANTHROPIC_KEY`, `VIGILAGENT_LLM_GEMINI_KEY`, `VIGILAGENT_LLM_CUSTOM_KEY`            | Provider API keys                     |
+| Redis       | `VIGILAGENT_REDIS_HOST`, `VIGILAGENT_REDIS_PORT`                                                                                 | Cache and rate limit store            |
+| NATS        | `VIGILAGENT_NATS_URL`                                                                                                           | Message queue connection              |
+| Observability| `VIGILAGENT_LOG_LEVEL`, `VIGILAGENT_LOG_FORMAT`                                                                                  | Logging configuration                 |
 
 > For the complete configuration reference, see [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
@@ -421,7 +421,7 @@ cp .env.example .env
 
 ## Testing
 
-VigilAgent maintains **183 test files** across **58 packages** using Go's standard testing framework with [testify](https://github.com/stretchr/testify) assertions.
+VigilAgent maintains a Go test suite with tests colocated alongside the packages they cover.
 
 ```bash
 make test              # Run all unit tests
@@ -431,6 +431,8 @@ make test-cover        # Generate coverage report
 make test-integration  # Run integration tests
 make bench             # Run benchmarks
 ```
+
+For a live end-to-end run against a local OpenAI-compatible provider, use `scripts/e2e_freellmapi.ps1` (see [docs/E2E_FREELLMAPI.md](docs/E2E_FREELLMAPI.md) for prerequisites and checks).
 
 > For the complete testing guide, see [docs/TESTING.md](docs/TESTING.md).
 
@@ -470,7 +472,7 @@ VigilAgent implements defense-in-depth security:
 - **IP Filtering**: CIDR-based allowlisting/denylisting with trusted proxy support
 - **Account Lockout**: Progressive lockout after failed authentication attempts
 
-> For the complete security documentation, see [docs/SECURITY.md](docs/SECURITY.md).
+> For the complete security documentation, see [SECURITY.md](SECURITY.md).
 
 ---
 

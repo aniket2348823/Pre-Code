@@ -30,6 +30,11 @@ function fakeContext(storedKey = 'va_stale-key-from-old-setup'): { secrets: { ge
 }
 
 vi.mock('vscode', () => ({
+    // Required so extension.ts (and its static class initializers) can be
+    // imported for the pure webview-hardening tests below.
+    CodeActionKind: { QuickFix: 'quickfix' },
+    TreeItem: class {},
+    TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
     workspace: {
         getConfiguration: () => ({ get: () => '' }),
         workspaceFolders: undefined,
@@ -156,5 +161,86 @@ describe('VigilAgentClient 401 self-heal', () => {
         expect(calls[1].init.headers['Authorization']).toBe('Bearer local-dev');
         // The third call skips the stored key entirely — session is healed.
         expect(calls[2].init.headers['Authorization']).toBe('Bearer local-dev');
+    });
+});
+
+describe('Custom provider base URL validation', () => {
+    it('accepts an https endpoint on any host', async () => {
+        const { validateCustomBaseUrl } = await import('./client.js');
+        expect(validateCustomBaseUrl('https://api.example.com/v1')).toBeUndefined();
+        expect(validateCustomBaseUrl('https://127.0.0.1:8443/v1')).toBeUndefined();
+    });
+
+    it('accepts plain http on localhost', async () => {
+        const { validateCustomBaseUrl } = await import('./client.js');
+        expect(validateCustomBaseUrl('http://localhost:31415/v1')).toBeUndefined();
+        expect(validateCustomBaseUrl('http://127.0.0.1:31415/v1')).toBeUndefined();
+    });
+
+    it('rejects plain http on a remote host', async () => {
+        const { validateCustomBaseUrl } = await import('./client.js');
+        expect(validateCustomBaseUrl('http://remote.example.com/v1')).toMatch(/localhost/);
+    });
+
+    it('rejects missing, malformed, and non-http(s) URLs', async () => {
+        const { validateCustomBaseUrl } = await import('./client.js');
+        expect(validateCustomBaseUrl('')).toMatch(/required/);
+        expect(validateCustomBaseUrl('   ')).toMatch(/required/);
+        expect(validateCustomBaseUrl('not a url')).toMatch(/valid URL/);
+        expect(validateCustomBaseUrl('ftp://localhost/v1')).toMatch(/http or https/);
+    });
+});
+
+describe('Cost dashboard webview hardening', () => {
+    it('escapes a configured gateway URL so it cannot break out of the inline script', async () => {
+        const { getCostDashboardHtml } = await import('./extension.js');
+        const html = getCostDashboardHtml('https://gw.example/v1</script><script>alert(1)</script>');
+
+        expect(html.match(/<script/g)).toHaveLength(1);
+        expect(html.match(/<\/script>/g)).toHaveLength(1);
+        expect(html).not.toContain('<script>alert(1)');
+        expect(html).toContain('\\u003c/script\\u003e');
+    });
+
+    it('sets a nonce script-src CSP, tags the script with it, and restricts connect-src', async () => {
+        const { getCostDashboardHtml } = await import('./extension.js');
+        const html = getCostDashboardHtml('https://gw.example:9090');
+
+        const match = html.match(/script-src 'nonce-([0-9a-f]{32})'/);
+        expect(match).not.toBeNull();
+        expect(html).toContain(`<script nonce="${match![1]}">`);
+        expect(html).toContain('connect-src https://gw.example:9090');
+        expect(html).not.toContain("script-src 'unsafe-inline'");
+    });
+});
+
+describe('VigilAgentClient secret-transport guard', () => {
+    it('refuses to send the API key to a remote plain-HTTP backend in recordSkillOutcome', async () => {
+        const { VigilAgentClient } = await import('./client.js');
+        const client = new VigilAgentClient('http://api.example.com');
+        client.setContext(fakeContext() as any);
+
+        await client.recordSkillOutcome(
+            { id: 's1', role: 'deterministic', severity: 'high', line_start: 1, line_end: 1, message: 'x', confidence: 0.9 },
+            'accepted'
+        );
+
+        // The guard must stop the request before fetch is ever called.
+        expect(calls).toHaveLength(0);
+    });
+
+    it('allows the skill-outcome call to a localhost backend', async () => {
+        const { VigilAgentClient } = await import('./client.js');
+        const client = new VigilAgentClient('http://localhost:8080');
+        client.setContext(fakeContext() as any);
+        setResponses([jsonResponse(200, {})]);
+
+        await client.recordSkillOutcome(
+            { id: 's1', role: 'deterministic', severity: 'high', line_start: 1, line_end: 1, message: 'x', confidence: 0.9 },
+            'accepted'
+        );
+
+        expect(calls).toHaveLength(1);
+        expect(calls[0].init.headers['Authorization']).toBe('Bearer va_stale-key-from-old-setup');
     });
 });

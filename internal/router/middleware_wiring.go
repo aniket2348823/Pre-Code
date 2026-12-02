@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -40,6 +42,51 @@ type MiddlewareConfig struct {
 	// of 180s. Must stay below the server's http.Server.WriteTimeout so the
 	// graceful error response can still be written when the deadline fires.
 	SlowPathTimeout time.Duration
+}
+
+// setupRequestID mounts the request-ID middleware at most once per Router.
+// Both construction paths (New and NewWithMiddleware) and the observability
+// helper call this, so the header/context propagation is guaranteed present
+// without ever being stacked twice.
+func (r *Router) setupRequestID() {
+	if r.requestIDMounted {
+		return
+	}
+	r.requestIDMounted = true
+	r.Use(requestid.Middleware)
+}
+
+// setupHardeningMiddleware mounts the base hardening stack that every
+// construction path must carry: distributed tracing, the global 2 MiB request
+// body cap, security headers, and JWT revocation checks.
+//
+// It used to live inline in setupMiddleware(), which meant the production
+// NewWithMiddleware() path silently dropped all of it (body cap included) —
+// the exact "unused middleware package" symptom. Both constructors now funnel
+// through this single helper, so adding a hardening layer here wires it for
+// production automatically. Audit logging is deliberately absent: it is
+// mounted per route group (see routes.go) so rows can carry the user ID.
+func (r *Router) setupHardeningMiddleware() {
+	// Request ID first so every subsequent log/audit line can correlate.
+	r.setupRequestID()
+
+	r.Use(mw.TracingMiddleware)
+
+	// Enforce the 2 MiB request-body cap globally (scan_handlers documents it).
+	r.Use(limitBodySize)
+
+	r.Use(r.securityHeadersMiddleware)
+
+	// JWT blacklist — reject revoked tokens on all requests
+	if r.blacklist != nil {
+		r.Use(r.blacklist.Middleware)
+		r.Use(r.blacklist.MiddlewareWithUserRevocation)
+	}
+
+	// NOTE: audit logging is NOT mounted here. It needs the authenticated
+	// user, so it lives inside the protected route group (routes.go), after
+	// r.authMiddleware. Mounting it globally wrote every audit row with an
+	// empty user_id, because no claims existed yet.
 }
 
 // setupSecurityMiddleware applies security-focused middleware: request signing,
@@ -172,9 +219,9 @@ func isSlowLLMPath(path string) bool {
 // setupObservabilityMiddleware applies observability-focused middleware:
 // request ID propagation, structured logging, and sensitive field redaction.
 func (r *Router) setupObservabilityMiddleware(cfg *MiddlewareConfig) {
-	// 1. Request ID (use dedicated package if configured)
+	// 1. Request ID (idempotent — the hardening helper may have mounted it)
 	if cfg != nil && cfg.RequestID {
-		r.Use(requestid.Middleware)
+		r.setupRequestID()
 	}
 
 	// 2. Sensitive field redaction — logs requests without passwords/API keys.
@@ -203,7 +250,12 @@ func NewWithMiddleware(opts Options, mcfg *MiddlewareConfig) *Router {
 	// TimeoutHandler and crashes the request with a raw 500 + stack trace.
 	r.Use(middleware.Recoverer)
 
-	// Wire security middleware first (outermost)
+	// Base hardening stack (request-id, tracing, body cap, security headers,
+	// JWT revocation, audit). Mounted BEFORE the configurable layers so the
+	// request ID is available to them and a timeout can never hide it.
+	r.setupHardeningMiddleware()
+
+	// Wire security middleware
 	r.setupSecurityMiddleware(mcfg)
 
 	// Wire resilience middleware
@@ -211,6 +263,10 @@ func NewWithMiddleware(opts Options, mcfg *MiddlewareConfig) *Router {
 
 	// Wire observability middleware
 	r.setupObservabilityMiddleware(mcfg)
+
+	// WebSocket hub/handler — New() used to be the only constructor that
+	// created these, so /ws silently no-oped on this path.
+	r.initWebSocket()
 
 	// Routes must come LAST (after all middleware).
 	r.setupRoutes()
@@ -271,7 +327,7 @@ func (r *Router) middlewareProcessHandler(w http.ResponseWriter, req *http.Reque
 	}
 
 	// Standard JSON mode — run scanner + extraction
-	result := r.runMiddlewarePipeline(req, mwInput)
+	result := r.runMiddlewareRequest(req, mwInput)
 	response.JSON(w, http.StatusOK, result)
 }
 
@@ -289,7 +345,7 @@ func (r *Router) handleStreamingProcess(w http.ResponseWriter, req *http.Request
 		"message":   "Starting middleware pipeline...",
 	})
 
-	result := r.runMiddlewarePipeline(req, input)
+	result := r.runMiddlewareRequest(req, input)
 
 	if result.ScanResult != nil && len(result.ScanResult.Findings) > 0 {
 		stream.Send(sse.Event{Event: "findings", Data: result.ScanResult.Findings})
@@ -309,6 +365,10 @@ type middlewareResult struct {
 	SkillsExtracted []*skillengine.Skill   `json:"skills_extracted,omitempty"`
 	PipelineResult  *pipelineReport        `json:"pipeline_result,omitempty"`
 	Metrics         map[string]interface{} `json:"metrics,omitempty"`
+	// StagesSkipped names every stage (or step) that did not run and why, so a
+	// degraded response is distinguishable from a complete one. Populated by
+	// both the injected pipeline path and the router-local fallback.
+	StagesSkipped []string `json:"stages_skipped,omitempty"`
 }
 
 type pipelineReport struct {
@@ -342,7 +402,56 @@ type middlewareInput struct {
 	Context     *contextInput
 }
 
-// runMiddlewarePipeline executes the deterministic pipeline (scan → extract patterns).
+// runMiddlewareRequest is the single entry point for the middleware endpoint.
+// When the unified pipeline was injected at startup the request runs through
+// it; otherwise (hand-built test routers, or a server that could not build one)
+// the router-local runMiddlewarePipeline stays the fallback. Both paths return
+// through completeMiddlewareResult, which is what keeps their responses
+// identical.
+func (r *Router) runMiddlewareRequest(req *http.Request, input middlewareInput) *middlewareResult {
+	if r.midPipeline == nil {
+		return r.runMiddlewarePipeline(req, input)
+	}
+
+	userID := ""
+	if claims, ok := auth.ClaimsFromContext(req.Context()); ok && claims != nil {
+		userID = claims.UserID
+	}
+
+	det, err := r.midPipeline.RunDeterministic(req.Context(), &mw.Request{
+		ID:          req.Header.Get("X-Request-Id"),
+		UserID:      userID,
+		TaskType:    input.TaskType,
+		Description: input.Description,
+		Code:        input.Code,
+		Language:    input.Language,
+		Filename:    input.Filename,
+		Budget:      input.Budget,
+	})
+	if err != nil {
+		// Fail soft: a pipeline abort must not turn a deterministic endpoint
+		// into a 500. Run the fallback and report why the pipeline was bypassed.
+		slog.Warn("middleware: injected pipeline aborted, using router fallback", "error", err)
+		result := r.runMiddlewarePipeline(req, input)
+		result.StagesSkipped = append(result.StagesSkipped, "pipeline: "+err.Error())
+		return result
+	}
+
+	result := &middlewareResult{
+		Description: input.Description,
+		TaskType:    input.TaskType,
+		ScanResult:  det.Report,
+	}
+	for _, s := range det.Skipped {
+		result.StagesSkipped = append(result.StagesSkipped, fmt.Sprintf("%s: %s", s.Stage, s.Reason))
+	}
+
+	return r.completeMiddlewareResult(req, input, result)
+}
+
+// runMiddlewarePipeline is the router-local fallback (scan → extract patterns)
+// used when no unified pipeline was injected. Do not delete: it keeps the
+// endpoint working for routers built with a bare Options struct.
 func (r *Router) runMiddlewarePipeline(req *http.Request, input middlewareInput) *middlewareResult {
 	result := &middlewareResult{
 		Description: input.Description,
@@ -357,8 +466,18 @@ func (r *Router) runMiddlewarePipeline(req *http.Request, input middlewareInput)
 			Filename: input.Filename,
 		})
 		result.ScanResult = report
+	} else if input.Code != "" {
+		result.StagesSkipped = append(result.StagesSkipped, "scan: no scanner")
 	}
 
+	return r.completeMiddlewareResult(req, input, result)
+}
+
+// completeMiddlewareResult runs every step that does not depend on where the
+// scan report came from: the deterministic validation pipeline, pattern
+// extraction and the metrics block. Scan-result-dependent output therefore has
+// exactly one implementation, shared by the injected and fallback paths.
+func (r *Router) completeMiddlewareResult(req *http.Request, input middlewareInput, result *middlewareResult) *middlewareResult {
 	// Step 2: Run the unified validation pipeline
 	if r.pipeline != nil {
 		pipelineReq := &pipelineRequest{
@@ -367,12 +486,18 @@ func (r *Router) runMiddlewarePipeline(req *http.Request, input middlewareInput)
 			Language:    input.Language,
 			Filename:    input.Filename,
 		}
-		pipelineReport := r.runPipeline(req, pipelineReq)
-		result.PipelineResult = pipelineReport
+		result.PipelineResult = r.runPipeline(req, pipelineReq)
+	} else {
+		result.StagesSkipped = append(result.StagesSkipped, "pipeline_result: no validation pipeline")
 	}
 
 	// Step 3: Extract vulnerability patterns from scanner findings
-	if r.skillEng != nil && result.ScanResult != nil && len(result.ScanResult.Findings) > 0 {
+	switch {
+	case result.ScanResult == nil || len(result.ScanResult.Findings) == 0:
+		// No findings — nothing to extract.
+	case r.skillEng == nil:
+		result.StagesSkipped = append(result.StagesSkipped, "extract: no skill engine")
+	default:
 		for _, f := range result.ScanResult.Findings {
 			skill, _ := r.skillEng.ExtractFromFinding(skillengine.Finding{
 				Severity:   string(f.Severity),

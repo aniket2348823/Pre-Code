@@ -19,20 +19,23 @@ EXCEPTION WHEN OTHERS THEN
     NULL;
 END $$;
 
--- Drop all secondary idx_* indexes to clear all Supabase Linter Unused Index warnings
-DO $$
-DECLARE
-    idx RECORD;
-BEGIN
-    FOR idx IN 
-        SELECT indexname, tablename 
-        FROM pg_indexes 
-        WHERE schemaname = 'public' 
-          AND indexname LIKE 'idx_%'
-    LOOP
-        EXECUTE format('DROP INDEX IF EXISTS public.%I;', idx.indexname);
-    END LOOP;
-END $$;
+-- Drop only the known legacy indexes superseded by the explicit indexes
+-- created later in this migration. A blanket `LIKE 'idx_%'` purge deleted
+-- every secondary index in public (including application-created ones), which
+-- silently destroyed valid covering indexes. Names are explicit and guarded
+-- with IF EXISTS so a database without them is unaffected.
+DROP INDEX IF EXISTS public.idx_users_email;
+DROP INDEX IF EXISTS public.idx_users_active_legacy;
+DROP INDEX IF EXISTS public.idx_organizations_slug;
+DROP INDEX IF EXISTS public.idx_projects_org_id;
+DROP INDEX IF EXISTS public.idx_projects_status;
+DROP INDEX IF EXISTS public.idx_tasks_project_id;
+DROP INDEX IF EXISTS public.idx_tasks_status;
+DROP INDEX IF EXISTS public.idx_events_session_id;
+DROP INDEX IF EXISTS public.idx_sessions_project_id;
+DROP INDEX IF EXISTS public.idx_agents_project_id;
+DROP INDEX IF EXISTS public.idx_skills_name;
+DROP INDEX IF EXISTS public.idx_api_keys_key_hash;
 
 -- Dynamically drop all existing policies on feature_flags, webhook_deliveries, webhook_endpoints
 DO $$

@@ -4,10 +4,38 @@ metadata:
   name: vigilagent-config
   namespace: vigilagent
 data:
+  # Keys are the env-var form of the Viper keys in internal/config/config.go:
+  #   VIGILAGENT_<PATH> where PATH is the config key with "." replaced by "_".
+  # Anything misspelled here is silently ignored by Viper, so keep this list in
+  # sync with the code (see docs/DEPLOYMENT.md#environment-configuration).
+  VIGILAGENT_SERVER_HOST: "0.0.0.0"
   VIGILAGENT_SERVER_PORT: "8080"
   VIGILAGENT_SERVER_ENV: "production"
+  VIGILAGENT_SERVER_BASE_URL: "https://api.vigilagent.com"
+  # server.rate_limit_per_min (was VIGILAGENT_RATE_LIMIT_PER_MINUTE, ignored)
+  VIGILAGENT_SERVER_RATE_LIMIT_PER_MIN: "600"
   VIGILAGENT_LOG_LEVEL: "info"
+  VIGILAGENT_LOG_FORMAT: "json"
+
+  VIGILAGENT_DATABASE_PORT: "5432"
+  # database.sslmode must not be "disable" in production (Config.Validate).
+  VIGILAGENT_DATABASE_SSLMODE: "require"
+  VIGILAGENT_DATABASE_MAX_OPEN_CONNS: "25"
+  VIGILAGENT_DATABASE_MAX_IDLE_CONNS: "10"
+
+  VIGILAGENT_REDIS_PORT: "6379"
+  VIGILAGENT_REDIS_DB: "0"
+
+  # nats.url — the code has no "nats host" setting.
+  VIGILAGENT_NATS_URL: "nats://nats:4222"
+  VIGILAGENT_NATS_STREAM: "vigilagent"
+
+  # cors.allowed_origins must not contain "*" in production. Comma-separated.
+  VIGILAGENT_CORS_ALLOWED_ORIGINS: "https://app.vigilagent.com"
+
   VIGILAGENT_LLM_DEFAULT_MODEL: "claude-sonnet-4-20250514"
   VIGILAGENT_LLM_BUDGET_PER_TASK: "1.00"
-  VIGILAGENT_CORS_ALLOWED_ORIGINS: "https://app.vigilagent.com"
-  VIGILAGENT_RATE_LIMIT_PER_MINUTE: "100"
+
+  # Migrations are applied by cmd/migrate (a Job) before the rollout, not by
+  # every replica at startup.
+  VIGILAGENT_RUN_MIGRATIONS: "false"

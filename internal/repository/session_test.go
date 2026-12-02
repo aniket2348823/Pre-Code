@@ -11,7 +11,7 @@ import (
 
 func TestNewSessionRepository(t *testing.T) {
 	t.Run("creates repo with pool", func(t *testing.T) {
-		conn := database.NewConn(nil)
+		conn := database.NewConn(nil, nil)
 		r := NewSessionRepository(conn)
 		require.NotNil(t, r)
 		assert.Equal(t, conn, r.pool)
@@ -104,7 +104,7 @@ func TestSessionRepository_ListByAgent_NilPool(t *testing.T) {
 }
 
 func TestSessionRepository_StartStaleSessionCleanup_ReturnsCancelFunc(t *testing.T) {
-	conn := database.NewConn(nil)
+	conn := database.NewConn(nil, nil)
 	r := NewSessionRepository(conn)
 	ctx := t.Context()
 

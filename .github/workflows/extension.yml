@@ -33,6 +33,10 @@ jobs:
         working-directory: vscode-extension
         run: npm run lint
 
+      - name: Run unit tests (vitest)
+        working-directory: vscode-extension
+        run: npm test
+
       - name: Package VSIX
         working-directory: vscode-extension
         run: npx @vscode/vsce package

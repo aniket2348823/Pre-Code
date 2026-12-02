@@ -468,7 +468,7 @@ func TestHandleNewEndpoint_Success(t *testing.T) {
 
 ### 5. Update OpenAPI Spec
 
-Add the endpoint definition to `internal/router/openapi.yaml`.
+Add the endpoint definition in `internal/router/openapi.go` (`GenerateOpenAPI()` / `addPath`). `internal/router/openapi.yaml` is the embedded spec served at `/api/v1/docs/openapi.yaml`.
 
 ---
 

@@ -1,0 +1,801 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "go_sqli_sprintf",
+      "language": "go",
+      "filename": "internal/users/repository.go",
+      "code": "package users\n\nimport \"fmt\"\n\nfunc findByName(name string) string {\n\treturn fmt.Sprintf(\"SELECT id FROM users WHERE name = '%s'\", name)\n}",
+      "expect": [
+        {
+          "rule_id": "sql_injection",
+          "line": 6
+        }
+      ]
+    },
+    {
+      "name": "go_sqli_string_concat",
+      "language": "go",
+      "filename": "internal/accounts/lookup.go",
+      "code": "package accounts\n\nfunc lookup(id string) string {\n\tquery := \"SELECT email FROM accounts WHERE id = \" + id\n\treturn query\n}",
+      "expect": [
+        {
+          "rule_id": "sql_injection_string_concat",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "go_command_injection",
+      "language": "go",
+      "filename": "internal/handlers/ping.go",
+      "code": "package handlers\n\nimport (\n\t\"net/http\"\n\t\"os/exec\"\n)\n\nfunc ping(w http.ResponseWriter, r *http.Request) {\n\tout, err := exec.Command(\"sh\", \"-c\", \"ping -c 1 \"+r.FormValue(\"host\")).Output()\n\tif err != nil {\n\t\tw.WriteHeader(http.StatusInternalServerError)\n\t\treturn\n\t}\n\tw.Write(out)\n}",
+      "expect": [
+        {
+          "rule_id": "command_injection",
+          "line": 9
+        },
+        {
+          "rule_id": "command_injection_shell_concat",
+          "line": 9
+        }
+      ]
+    },
+    {
+      "name": "go_queryrow_tainted",
+      "language": "go",
+      "filename": "internal/handlers/lookup.go",
+      "code": "package handlers\n\nimport \"database/sql\"\n\nfunc lookup(db *sql.DB, userInput string) {\n\tdb.QueryRow(\"SELECT * FROM users WHERE id = \" + userInput)\n}",
+      "expect": [
+        {
+          "rule_id": "sql_injection_string_concat",
+          "line": 6
+        }
+      ]
+    },
+    {
+      "name": "go_rows_conditional_close",
+      "language": "go",
+      "filename": "internal/repo/users.go",
+      "code": "package repo\n\nimport \"database/sql\"\n\nfunc listUsers(db *sql.DB, cond bool) {\n\trows, err := db.Query(\"SELECT id FROM users\")\n\tif err != nil {\n\t\treturn\n\t}\n\tif cond {\n\t\trows.Close()\n\t}\n}",
+      "forbid": [
+        "sql_rows_not_closed"
+      ]
+    },
+    {
+      "name": "go_taint_through_helper",
+      "language": "go",
+      "filename": "internal/handlers/search.go",
+      "code": "package handlers\n\nimport \"database/sql\"\n\nfunc buildQuery(input string) string {\n\treturn \"SELECT * FROM users WHERE name = \" + input\n}\n\nfunc search(db *sql.DB, userInput string) {\n\tquery := buildQuery(userInput)\n\tdb.Query(query)\n}",
+      "expect": [
+        {
+          "rule_id": "sql_injection_string_concat",
+          "line": 6
+        },
+        {
+          "rule_id": "sql_rows_not_closed",
+          "line": 11
+        }
+      ]
+    },
+    {
+      "name": "go_constant_not_tainted",
+      "language": "go",
+      "filename": "internal/handlers/safe.go",
+      "code": "package handlers\n\nimport \"database/sql\"\n\nfunc listUsers(db *sql.DB) {\n\tquery := \"SELECT * FROM users\"\n\tdb.Exec(query)\n}",
+      "forbid": [
+        "sql_injection",
+        "sql_injection_string_concat",
+        "sql_rows_not_closed"
+      ]
+    },
+    {
+      "name": "go_hardcoded_password",
+      "language": "go",
+      "filename": "internal/config/defaults.go",
+      "code": "package config\n\nconst defaultDBPassword = \"Pr0d-Passw0rd-2024\"",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "name": "go_insecure_tls",
+      "language": "go",
+      "filename": "internal/client/transport.go",
+      "code": "package client\n\nimport \"crypto/tls\"\n\nfunc newTransport() *http.Transport {\n\treturn \u0026http.Transport{\n\t\tTLSClientConfig: \u0026tls.Config{InsecureSkipVerify: true},\n\t}\n}",
+      "expect": [
+        {
+          "rule_id": "insecure_tls",
+          "line": 7
+        }
+      ]
+    },
+    {
+      "name": "go_rows_not_closed",
+      "language": "go",
+      "filename": "internal/repo/users.go",
+      "code": "package repo\n\nimport \"database/sql\"\n\nfunc countUsers(db *sql.DB) (int, error) {\n\trows, err := db.Query(\"SELECT id FROM users\")\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\tcount := 0\n\tfor rows.Next() {\n\t\tcount++\n\t}\n\treturn count, nil\n}",
+      "expect": [
+        {
+          "rule_id": "sql_rows_not_closed",
+          "line": 6
+        }
+      ]
+    },
+    {
+      "name": "python_command_injection",
+      "language": "python",
+      "filename": "app/views/ping.py",
+      "code": "import os\nfrom flask import request\n\ndef ping():\n    host = request.args.get(\"host\")\n    return os.system(\"ping -c 1 \" + request.args.get(\"host\"))",
+      "expect": [
+        {
+          "rule_id": "python_command_injection",
+          "line": 6
+        }
+      ]
+    },
+    {
+      "name": "python_eval_request_input",
+      "language": "python",
+      "filename": "app/views/calc.py",
+      "code": "from flask import request\n\ndef calculate():\n    return eval(request.form[\"expr\"])",
+      "expect": [
+        {
+          "rule_id": "python_eval_exec",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "python_pickle_untrusted",
+      "language": "python",
+      "filename": "app/sessions.py",
+      "code": "import pickle\n\ndef load_session(raw):\n    return pickle.loads(raw)",
+      "expect": [
+        {
+          "rule_id": "python_pickle_load",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "python_sqli_fstring",
+      "language": "python",
+      "filename": "app/repo/users.py",
+      "code": "def find_user(cursor, email):\n    cursor.execute(f\"SELECT id FROM users WHERE email = {email}\")\n    return cursor.fetchone()",
+      "expect": [
+        {
+          "rule_id": "python_sql_injection_fstring",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "python_unsafe_yaml",
+      "language": "python",
+      "filename": "app/config.py",
+      "code": "import yaml\n\ndef load_config(stream):\n    return yaml.load(stream)",
+      "expect": [
+        {
+          "rule_id": "python_unsafe_yaml",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "python_subprocess_shell_true",
+      "language": "python",
+      "filename": "app/views/ping.py",
+      "code": "import subprocess\nfrom flask import request\n\ndef ping():\n    host = request.args.get(\"host\")\n    return subprocess.run(\"ping -c 1 \" + host, shell=True)",
+      "expect": [
+        {
+          "rule_id": "python_command_injection",
+          "line": 5
+        }
+      ]
+    },
+    {
+      "name": "python_exec_user_input",
+      "language": "python",
+      "filename": "app/views/exec.py",
+      "code": "import sys\n\ndef run():\n    exec(sys.argv[1])",
+      "expect": [
+        {
+          "rule_id": "python_eval_exec",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "python_sqli_percent_format",
+      "language": "python",
+      "filename": "app/repo/users.py",
+      "code": "def find_user(cursor, user_id):\n    cursor.execute(\"SELECT id FROM users WHERE id = %s\" % user_id)\n    return cursor.fetchone()",
+      "expect": [
+        {
+          "rule_id": "python_sql_injection_format",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "python_hardcoded_secret",
+      "language": "python",
+      "filename": "app/config.py",
+      "code": "api_key = \"sk_live_PLACEHOLDER_REPLACE_WITH_REAL_KEY\"",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 1
+        }
+      ]
+    },
+    {
+      "name": "safe_python_parameterized_query",
+      "language": "python",
+      "filename": "app/repo/users.py",
+      "code": "def find_user(cursor, user_id):\n    cursor.execute(\"SELECT id FROM users WHERE id = %s\", (user_id,))\n    return cursor.fetchone()",
+      "forbid": [
+        "python_sql_injection_fstring",
+        "python_sql_injection_format",
+        "sql_injection",
+        "sql_injection_string_concat"
+      ]
+    },
+    {
+      "name": "safe_python_subprocess_list",
+      "language": "python",
+      "filename": "app/tests_runner.py",
+      "code": "import subprocess\n\ndef run_tests():\n    return subprocess.run([\"pytest\", \"-q\"], shell=False, check=True)",
+      "forbid": [
+        "python_command_injection"
+      ]
+    },
+    {
+      "name": "safe_python_literal_eval",
+      "language": "python",
+      "filename": "app/parse.py",
+      "code": "import ast\n\ndef parse_literal(payload):\n    return ast.literal_eval(payload)",
+      "forbid": [
+        "python_eval_exec"
+      ]
+    },
+    {
+      "name": "safe_python_safe_load",
+      "language": "python",
+      "filename": "app/config.py",
+      "code": "import yaml\n\ndef load_config(stream):\n    return yaml.safe_load(stream)",
+      "forbid": [
+        "python_unsafe_yaml"
+      ]
+    },
+    {
+      "name": "js_xss_innerhtml",
+      "language": "javascript",
+      "filename": "web/static/comment.js",
+      "code": "function renderComment(el, comment) {\n  el.innerHTML = \"\u003cdiv class='comment'\u003e\" + comment + \"\u003c/div\u003e\";\n}",
+      "expect": [
+        {
+          "rule_id": "xss_unsafe_js",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "js_hardcoded_api_key",
+      "language": "javascript",
+      "filename": "server/billing.js",
+      "code": "const express = require(\"express\");\n\nconst stripeApiKey = \"sk_live_51H8xQ2eZvKYlo2C\";\n\nmodule.exports = { stripeApiKey };",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "name": "js_slack_token",
+      "language": "javascript",
+      "filename": "server/notify.js",
+      "code": "const token = \"xoxb-2847592016-9f8e7d6c5b4a\";\nconsole.log(token);",
+      "expect": [
+        {
+          "rule_id": "slack_token",
+          "line": 1
+        }
+      ]
+    },
+    {
+      "name": "java_sqli_concat",
+      "language": "java",
+      "filename": "src/main/java/UserRepository.java",
+      "code": "public class UserRepository {\n    public String queryFor(String userId) {\n        String sql = \"SELECT id FROM users WHERE id = \" + userId;\n        return sql;\n    }\n}",
+      "expect": [
+        {
+          "rule_id": "sql_injection_string_concat",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "name": "java_hardcoded_password",
+      "language": "java",
+      "filename": "src/main/java/DbConfig.java",
+      "code": "public class DbConfig {\n    private static final String DB_PASSWORD = \"Pr0d-Java-Pass-2024\";\n}",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "java_jdbc_connection_string",
+      "language": "java",
+      "filename": "src/main/java/DbConfig.java",
+      "code": "public class DbConfig {\n    public static final String URL = \"jdbc:mysql://root:toor1234@db.internal:3306/app\";\n}",
+      "expect": [
+        {
+          "rule_id": "hardcoded_connection_string",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "java_embedded_private_key",
+      "language": "java",
+      "filename": "src/main/java/KeyLoader.java",
+      "code": "public class KeyLoader {\n    private static final String KEY = \"-----BEGIN RSA PRIVATE KEY-----\\nMIIEow\";\n}",
+      "expect": [
+        {
+          "rule_id": "private_key_literal",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "php_hardcoded_password",
+      "language": "php",
+      "filename": "public/db.php",
+      "code": "\u003c?php\n$db_password = \"php-S3cret-2024\";\n$pdo = new PDO(\"mysql:host=localhost;dbname=app\", \"app\", $db_password);",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "php_chmod_777",
+      "language": "php",
+      "filename": "public/upload.php",
+      "code": "\u003c?php\n$path = \"/var/www/uploads/\" . basename($_FILES[\"file\"][\"name\"]);\nchmod($path, 0777);\nmove_uploaded_file($_FILES[\"file\"][\"tmp_name\"], $path);",
+      "expect": [
+        {
+          "rule_id": "chmod_777",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "name": "ruby_hardcoded_password",
+      "language": "ruby",
+      "filename": "lib/db.rb",
+      "code": "DB_PASSWORD = \"ruby-S3cret-2024\"\nconn = PG.connect(host: \"db\", password: DB_PASSWORD)",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 1
+        }
+      ]
+    },
+    {
+      "name": "ruby_chmod_777",
+      "language": "ruby",
+      "filename": "lib/uploads.rb",
+      "code": "require \"fileutils\"\n\nFileUtils.chmod(0777, \"/srv/uploads\")",
+      "expect": [
+        {
+          "rule_id": "chmod_777",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "name": "yaml_plaintext_password",
+      "language": "yaml",
+      "filename": "deploy/app.yaml",
+      "code": "server:\n  port: 8080\n  database_password: \"yaml-S3cret-2024\"",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "name": "yaml_embedded_private_key",
+      "language": "yaml",
+      "filename": "deploy/secret.yaml",
+      "code": "apiVersion: v1\nkind: Secret\ndata:\n  tls.key: \"-----BEGIN RSA PRIVATE KEY-----\"",
+      "expect": [
+        {
+          "rule_id": "private_key_literal",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "dockerfile_plaintext_password",
+      "language": "dockerfile",
+      "filename": "Dockerfile",
+      "code": "FROM python:3.12-slim\nENV DB_PASSWORD=\"docker-S3cret-2024\"\nCOPY . /app\nUSER app",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "dockerfile_connection_string",
+      "language": "dockerfile",
+      "filename": "Dockerfile.worker",
+      "code": "FROM node:20-alpine\nENV DATABASE_URL=\"postgres://app:supersecret@db:5432/app\"\nUSER node",
+      "expect": [
+        {
+          "rule_id": "hardcoded_connection_string",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "terraform_plaintext_password",
+      "language": "terraform",
+      "filename": "infra/db.tf",
+      "code": "resource \"aws_db_instance\" \"main\" {\n  engine   = \"postgres\"\n  username = \"app\"\n  password = \"tf-S3cret-2024\"\n}",
+      "expect": [
+        {
+          "rule_id": "hardcoded_password",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "terraform_static_aws_keys",
+      "language": "terraform",
+      "filename": "infra/provider.tf",
+      "code": "provider \"aws\" {\n  region                = \"us-east-1\"\n  access_key            = \"AKIAIOSFODNN7EXAMPLE\"\n  aws_secret_access_key = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"\n}",
+      "expect": [
+        {
+          "rule_id": "aws_access_key",
+          "line": 3
+        },
+        {
+          "rule_id": "aws_secret_key",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "safe_go_parameterized_query",
+      "language": "go",
+      "filename": "internal/users/query.go",
+      "code": "package users\n\nimport \"database/sql\"\n\nfunc findByEmail(db *sql.DB, email string) (*sql.Rows, error) {\n\trows, err := db.Query(\"SELECT id FROM users WHERE email = $1\", email)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tdefer rows.Close()\n\treturn rows, nil\n}",
+      "forbid": [
+        "sql_injection",
+        "sql_injection_raw_query",
+        "sql_injection_string_concat",
+        "sql_rows_not_closed",
+        "goast_rows_not_closed"
+      ]
+    },
+    {
+      "name": "safe_go_constant_command",
+      "language": "go",
+      "filename": "internal/build/git.go",
+      "code": "package build\n\nimport \"os/exec\"\n\nfunc gitStatus() ([]byte, error) {\n\treturn exec.Command(\"git\", \"status\", \"--porcelain\").Output()\n}",
+      "forbid": [
+        "command_injection",
+        "command_injection_shell_concat",
+        "command_injection_shell_variable",
+        "goast_exec_tainted"
+      ]
+    },
+    {
+      "name": "safe_go_constant_url",
+      "language": "go",
+      "filename": "internal/health/check.go",
+      "code": "package health\n\nimport \"net/http\"\n\nfunc check() (*http.Response, error) {\n\treturn http.Get(\"https://status.internal/healthz\")\n}",
+      "forbid": [
+        "ssrf_http_get",
+        "goast_ssrf_tainted"
+      ]
+    },
+    {
+      "name": "safe_go_deferred_close",
+      "language": "go",
+      "filename": "internal/config/read.go",
+      "code": "package config\n\nimport \"os\"\n\nfunc readConfig() ([]byte, error) {\n\tf, err := os.Open(\"configs/app.yaml\")\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tdefer f.Close()\n\treturn os.ReadFile(\"configs/app.yaml\")\n}",
+      "forbid": [
+        "path_traversal",
+        "path_traversal_unsanitized",
+        "symlink_attack"
+      ]
+    },
+    {
+      "name": "safe_go_mutex_defer_unlock",
+      "language": "go",
+      "filename": "internal/cache/store.go",
+      "code": "package cache\n\nimport \"sync\"\n\ntype Store struct {\n\tmu sync.Mutex\n}\n\nfunc (s *Store) Set(k string) {\n\ts.mu.Lock()\n\tdefer s.mu.Unlock()\n\t_ = k\n}",
+      "forbid": [
+        "mutex_not_unlocked"
+      ]
+    },
+    {
+      "name": "safe_go_password_comparison",
+      "language": "go",
+      "filename": "internal/config/validate.go",
+      "code": "package config\n\nfunc isDefault(cfg Config) bool {\n\treturn cfg.Password == \"vigilagent\"\n}",
+      "forbid": [
+        "hardcoded_password"
+      ]
+    },
+    {
+      "name": "safe_js_text_content",
+      "language": "javascript",
+      "filename": "web/static/label.js",
+      "code": "function renderLabel(el, label) {\n  el.textContent = \"\u003cb\u003e\" + label + \"\u003c/b\u003e\";\n}",
+      "forbid": [
+        "xss_unsafe_js"
+      ]
+    },
+    {
+      "name": "safe_js_env_secret",
+      "language": "javascript",
+      "filename": "server/billing.js",
+      "code": "const apiKey = process.env.STRIPE_API_KEY;\n\nmodule.exports = { apiKey };",
+      "forbid": [
+        "hardcoded_password"
+      ]
+    },
+    {
+      "name": "safe_java_prepared_statement",
+      "language": "java",
+      "filename": "src/main/java/UserRepository.java",
+      "code": "public class UserRepository {\n    public PreparedStatement find(Connection conn, long id) throws SQLException {\n        PreparedStatement ps = conn.prepareStatement(\"SELECT id FROM users WHERE id = ?\");\n        ps.setLong(1, id);\n        return ps;\n    }\n}",
+      "forbid": [
+        "sql_injection",
+        "sql_injection_string_concat",
+        "sql_injection_raw_query"
+      ]
+    },
+    {
+      "name": "safe_php_prepared_statement",
+      "language": "php",
+      "filename": "public/users.php",
+      "code": "\u003c?php\n$stmt = $pdo-\u003eprepare(\"SELECT id FROM users WHERE email = :email\");\n$stmt-\u003eexecute([\":email\" =\u003e $email]);",
+      "forbid": [
+        "sql_injection",
+        "sql_injection_string_concat"
+      ]
+    },
+    {
+      "name": "safe_ruby_parameterized_query",
+      "language": "ruby",
+      "filename": "lib/users.rb",
+      "code": "def find_user(conn, id)\n  conn.exec_params(\"SELECT id FROM users WHERE id = $1\", [id])\nend",
+      "forbid": [
+        "sql_injection",
+        "sql_injection_string_concat"
+      ]
+    },
+    {
+      "name": "safe_yaml_env_reference",
+      "language": "yaml",
+      "filename": "deploy/app.yaml",
+      "code": "database:\n  host: db.internal\n  database_password: ${DB_PASSWORD}",
+      "forbid": [
+        "yaml_plaintext_secret",
+        "hardcoded_password"
+      ]
+    },
+    {
+      "name": "safe_yaml_secret_placeholder",
+      "language": "yaml",
+      "filename": "deploy/values.yaml",
+      "code": "api_key: CHANGEME\napi_secret: \"\"",
+      "forbid": [
+        "hardcoded_password",
+        "yaml_plaintext_secret"
+      ]
+    },
+    {
+      "name": "safe_dockerfile_nonroot_pinned",
+      "language": "dockerfile",
+      "filename": "Dockerfile",
+      "code": "FROM golang:1.26-alpine AS build\nWORKDIR /src\nCOPY . .\nRUN go build -o /out/app ./cmd/api\n\nFROM alpine:3.20\nUSER app",
+      "forbid": [
+        "dockerfile_root_user",
+        "dockerfile_latest_tag",
+        "hardcoded_password"
+      ]
+    },
+    {
+      "name": "safe_terraform_private_bucket",
+      "language": "terraform",
+      "filename": "infra/storage.tf",
+      "code": "resource \"aws_s3_bucket\" \"assets\" {\n  bucket = \"company-assets\"\n  acl    = \"private\"\n}",
+      "forbid": [
+        "tf_public_bucket"
+      ]
+    },
+    {
+      "name": "safe_go_sha256",
+      "language": "go",
+      "filename": "internal/auth/fingerprint.go",
+      "code": "package auth\n\nimport (\n\t\"crypto/sha256\"\n\t\"encoding/hex\"\n)\n\nfunc fingerprint(data []byte) string {\n\tsum := sha256.Sum256(data)\n\treturn hex.EncodeToString(sum[:])\n}",
+      "forbid": [
+        "weak_hash_md5",
+        "weak_hash_sha1",
+        "weak_random"
+      ]
+    },
+    {
+      "name": "safe_js_constant_fetch",
+      "language": "javascript",
+      "filename": "server/health.js",
+      "code": "async function health() {\n  const res = await fetch(\"https://status.internal/healthz\");\n  return res.ok;\n}",
+      "forbid": [
+        "ssrf_http_get",
+        "ssrf_http_client",
+        "goast_ssrf_tainted"
+      ]
+    },
+    {
+      "name": "safe_go_test_fixture_sql",
+      "language": "go",
+      "filename": "internal/query/query_test.go",
+      "code": "package query\n\nconst listUsersSQL = \"SELECT id FROM users ORDER BY id\"\n\nfunc TestListUsers(t *testing.T) {\n\tif got := build(listUsersSQL); got == \"\" {\n\t\tt.Fatal(\"empty query\")\n\t}\n}",
+      "forbid": [
+        "sql_injection",
+        "sql_injection_string_concat"
+      ]
+    },
+    {
+      "name": "safe_dockerfile_secret_file",
+      "language": "dockerfile",
+      "filename": "Dockerfile",
+      "code": "FROM python:3.12-slim\nENV DB_PASSWORD_FILE=/run/secrets/db_password\nUSER app",
+      "forbid": [
+        "hardcoded_password",
+        "yaml_plaintext_secret"
+      ]
+    },
+    {
+      "name": "safe_go_generic_http_error",
+      "language": "go",
+      "filename": "internal/handlers/error.go",
+      "code": "package handlers\n\nfunc fail(w http.ResponseWriter) {\n\thttp.Error(w, \"internal server error\", http.StatusInternalServerError)\n}",
+      "forbid": [
+        "verbose_error_handler",
+        "error_in_response"
+      ]
+    },
+    {
+      "name": "rust_sql_injection_format",
+      "language": "rust",
+      "filename": "src/db/users.rs",
+      "code": "use sqlx::Row;\n\npub async fn get_user(pool: &sqlx::Pool<sqlx::Postgres>, user_input: &str) -> Result<User, sqlx::Error> {\n    let query = format!(\"SELECT * FROM users WHERE id = {}\", user_input);\n    sqlx::query(&query).fetch_one(pool).await\n}",
+      "expect": [
+        {
+          "rule_id": "rust_sql_injection",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "rust_command_injection_shell",
+      "language": "rust",
+      "filename": "src/handlers/exec.rs",
+      "code": "use std::process::Command;\n\npub fn execute(user_input: &str) -> std::io::Result<std::process::Output> {\n    Command::new(\"sh\")\n        .arg(\"-c\")\n        .arg(user_input)\n        .output()\n}",
+      "expect": [
+        {
+          "rule_id": "rust_command_injection",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "name": "rust_unsafe_deserialization_serde",
+      "language": "rust",
+      "filename": "src/api/parse.rs",
+      "code": "use serde_json;\n\npub fn parse_user(input: &str) -> Result<User, serde_json::Error> {\n    serde_json::from_str(input)\n}",
+      "expect": [
+        {
+          "rule_id": "rust_unsafe_deserialization",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "rust_hardcoded_secret",
+      "language": "rust",
+      "filename": "src/config/constants.rs",
+      "code": "pub const API_KEY: &str = \"sk_live_PLACEHOLDER_REPLACE_WITH_REAL_KEY\";\nlet password = \"super-secret-password-2024\";",
+      "expect": [
+        {
+          "rule_id": "rust_hardcoded_secret",
+          "line": 1
+        },
+        {
+          "rule_id": "rust_hardcoded_secret",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "name": "rust_unwrap_on_io_result",
+      "language": "rust",
+      "filename": "src/config/read.rs",
+      "code": "use std::fs;\n\npub fn read_config(path: &str) -> String {\n    fs::read_to_string(path).unwrap()\n}",
+      "expect": [
+        {
+          "rule_id": "rust_unwrap_expect_panic",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "rust_path_traversal_fs_read",
+      "language": "rust",
+      "filename": "src/handlers/files.rs",
+      "code": "use std::fs;\n\npub fn read_file(user_path: &str) -> std::io::Result<String> {\n    fs::read_to_string(user_path)\n}",
+      "expect": [
+        {
+          "rule_id": "rust_path_traversal",
+          "line": 4
+        }
+      ]
+    },
+    {
+      "name": "safe_rust_parameterized_query",
+      "language": "rust",
+      "filename": "src/db/users.rs",
+      "code": "use sqlx::Row;\n\npub async fn get_user(pool: &sqlx::Pool<sqlx::Postgres>, user_id: i32) -> Result<User, sqlx::Error> {\n    sqlx::query!(\"SELECT * FROM users WHERE id = $1\", user_id)\n        .fetch_one(pool)\n        .await\n}",
+      "forbid": [
+        "rust_sql_injection"
+      ]
+    },
+    {
+      "name": "safe_rust_command_fixed_args",
+      "language": "rust",
+      "filename": "src/build/git.rs",
+      "code": "use std::process::Command;\n\npub fn git_status() -> std::io::Result<std::process::Output> {\n    Command::new(\"git\")\n        .arg(\"status\")\n        .arg(\"--porcelain\")\n        .output()\n}",
+      "forbid": [
+        "rust_command_injection"
+      ]
+    },
+    {
+      "name": "safe_rust_deserialization_with_validation",
+      "language": "rust",
+      "filename": "src/api/validate.rs",
+      "code": "use serde::{Deserialize, Validate};\nuse validator::Validate;\n\n#[derive(Deserialize, Validate)]\nstruct UserInput {\n    #[validate(length(min = 1, max = 100))]\n    name: String,\n    #[validate(email)]\n    email: String,\n}\n\npub fn parse_user(input: &str) -> Result<UserInput, serde_json::Error> {\n    let user: UserInput = serde_json::from_str(input)?;\n    user.validate()?;\n    Ok(user)\n}",
+      "forbid": [
+        "rust_unsafe_deserialization"
+      ]
+    },
+    {
+      "name": "safe_rust_path_validation",
+      "language": "rust",
+      "filename": "src/handlers/files.rs",
+      "code": "use std::fs;\nuse std::path::Path;\n\npub fn read_file(user_path: &str) -> std::io::Result<String> {\n    let path = Path::new(user_path);\n    let clean_path = path.clean();\n    fs::read_to_string(clean_path)\n}",
+      "forbid": [
+        "rust_path_traversal"
+      ]
+    }
+  ]
+}

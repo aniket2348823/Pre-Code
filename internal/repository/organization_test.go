@@ -27,7 +27,7 @@ func setupTestDB(t *testing.T) *pgxpool.Pool {
 
 func setupTestDBConn(t *testing.T) *database.Conn {
 	t.Helper()
-	return database.NewConn(setupTestDB(t))
+	return database.NewConn(setupTestDB(t), nil)
 }
 
 func cleanupOrg(t *testing.T, pool *pgxpool.Pool, id string) {

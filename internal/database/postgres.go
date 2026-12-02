@@ -28,8 +28,8 @@ import (
 // ErrDBCircuitOpen is returned when the DB circuit breaker is open.
 var ErrDBCircuitOpen = errors.New("database circuit breaker is open")
 
-// dbCircuitBreaker is a package-level circuit breaker for the database pool.
-var dbCircuitBreaker = &struct {
+// CircuitBreaker is a per-pool circuit breaker for database connections.
+type CircuitBreaker struct {
 	mu           sync.Mutex
 	state        string // "closed", "open", "half-open"
 	failCount    int
@@ -37,23 +37,27 @@ var dbCircuitBreaker = &struct {
 	lastFailTime time.Time
 	threshold    int
 	resetTimeout time.Duration
-}{
-	state:        "closed",
-	threshold:    5,
-	resetTimeout: 30 * time.Second,
 }
 
-// CheckDBHealth returns nil if the database circuit breaker is closed (healthy).
-// Call this from health check endpoints.
-func CheckDBHealth() error {
-	dbCircuitBreaker.mu.Lock()
-	defer dbCircuitBreaker.mu.Unlock()
+// newCircuitBreaker creates a new circuit breaker with default settings.
+func newCircuitBreaker() *CircuitBreaker {
+	return &CircuitBreaker{
+		state:        "closed",
+		threshold:    5,
+		resetTimeout: 30 * time.Second,
+	}
+}
 
-	switch dbCircuitBreaker.state {
+// CheckHealth returns nil if the circuit breaker is closed (healthy).
+func (cb *CircuitBreaker) CheckHealth() error {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	switch cb.state {
 	case "open":
-		if time.Since(dbCircuitBreaker.lastFailTime) > dbCircuitBreaker.resetTimeout {
-			dbCircuitBreaker.state = "half-open"
-			dbCircuitBreaker.failCount = 0
+		if time.Since(cb.lastFailTime) > cb.resetTimeout {
+			cb.state = "half-open"
+			cb.failCount = 0
 			return nil
 		}
 		return ErrDBCircuitOpen
@@ -64,35 +68,42 @@ func CheckDBHealth() error {
 	}
 }
 
-// recordDBFailure increments the circuit breaker failure count and opens it when
-// the threshold is exceeded.
-func recordDBFailure() {
-	dbCircuitBreaker.mu.Lock()
-	defer dbCircuitBreaker.mu.Unlock()
-	dbCircuitBreaker.failCount++
-	dbCircuitBreaker.lastFailTime = time.Now()
-	if dbCircuitBreaker.failCount >= dbCircuitBreaker.threshold {
-		dbCircuitBreaker.state = "open"
+// recordFailure increments the failure count and opens the breaker when threshold is exceeded.
+func (cb *CircuitBreaker) recordFailure() {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	cb.failCount++
+	cb.lastFailTime = time.Now()
+	if cb.failCount >= cb.threshold {
+		cb.state = "open"
 		// #nosec log_injection: structured key-value logging (the rule's own recommended safe pattern) - no format-string interpolation of user input
-		slog.Warn("DB circuit breaker OPEN", "fail_count", dbCircuitBreaker.failCount)
+		slog.Warn("DB circuit breaker OPEN", "fail_count", cb.failCount)
 	}
 }
 
-// recordDBSuccess resets the circuit breaker on success (half-open → closed).
-func recordDBSuccess() {
-	dbCircuitBreaker.mu.Lock()
-	defer dbCircuitBreaker.mu.Unlock()
-	if dbCircuitBreaker.state == "half-open" {
-		dbCircuitBreaker.state = "closed"
-		dbCircuitBreaker.failCount = 0
+// recordSuccess resets the circuit breaker on success (half-open -> closed).
+func (cb *CircuitBreaker) recordSuccess() {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == "half-open" {
+		cb.state = "closed"
+		cb.failCount = 0
 		slog.Info("DB circuit breaker CLOSED (recovered)")
 	}
+}
+
+// State returns the current circuit breaker state for monitoring.
+func (cb *CircuitBreaker) State() string {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return cb.state
 }
 
 // Postgres holds the pgxpool connection pool.
 type Postgres struct {
 	Pool        *pgxpool.Pool
 	cancelStats context.CancelFunc
+	cb          *CircuitBreaker
 }
 
 var (
@@ -154,6 +165,15 @@ var (
 
 // NewPostgres creates a new pgxpool connection pool with SSL enforcement.
 func NewPostgres(ctx context.Context, cfg *config.DatabaseConfig) (*Postgres, error) {
+	// Fail safe: an unset sslmode would let the DSN negotiate plaintext.
+	// Normalize BEFORE ParseConfig/DSN so the fallback actually reaches the
+	// connection string; doing it afterwards parsed `sslmode=` as empty and
+	// silently negotiated a plaintext connection.
+	if strings.TrimSpace(cfg.SSLMode) == "" {
+		cfg.SSLMode = "require"
+		slog.Warn("database: sslmode not configured; defaulting to require")
+	}
+
 	poolCfg, err := pgxpool.ParseConfig(cfg.DSN())
 	if err != nil {
 		return nil, fmt.Errorf("unable to parse database config: %w", err)
@@ -161,14 +181,6 @@ func NewPostgres(ctx context.Context, cfg *config.DatabaseConfig) (*Postgres, er
 
 	// Disable prepared statement caching for compatibility with PgBouncer / Supabase Pooler
 	poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-
-	// Fail safe: an unset sslmode would let the DSN negotiate plaintext.
-	// Default to requiring TLS so credentials and data are never sent
-	// unencrypted to a remote database.
-	if strings.TrimSpace(cfg.SSLMode) == "" {
-		cfg.SSLMode = "require"
-		slog.Warn("database: sslmode not configured; defaulting to require")
-	}
 
 	// Enforce SSL/TLS in production
 	if shouldEnforceSSL(cfg) {
@@ -243,7 +255,10 @@ func NewPostgres(ctx context.Context, cfg *config.DatabaseConfig) (*Postgres, er
 		"sslmode", cfg.SSLMode,
 	)
 
-	p := &Postgres{Pool: pool}
+	p := &Postgres{
+		Pool: pool,
+		cb:   newCircuitBreaker(),
+	}
 
 	// Start periodic pool stats logging and metrics export
 	statsCtx, statsCancel := context.WithCancel(ctx)
@@ -348,7 +363,7 @@ func verifyChainOnly(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 // connections/transactions in context before falling back to the pool.
 // This is the recommended way to execute queries when RLS is enabled.
 func (p *Postgres) Conn() *Conn {
-	return NewConn(p.Pool)
+	return NewConn(p.Pool, p.cb)
 }
 
 // HealthCheck pings the database to verify connectivity.
@@ -587,20 +602,21 @@ func (p *Postgres) PoolHealthCheck(ctx context.Context) (map[string]any, error) 
 // they fall back to the shared pool.
 type Conn struct {
 	pool               *pgxpool.Pool
+	cb                 *CircuitBreaker
 	slowQueryThreshold time.Duration
 }
 
 // NewConn creates a context-aware connection wrapper around the pool.
-func NewConn(pool *pgxpool.Pool) *Conn {
-	return &Conn{pool: pool, slowQueryThreshold: 100 * time.Millisecond}
+func NewConn(pool *pgxpool.Pool, cb *CircuitBreaker) *Conn {
+	return &Conn{pool: pool, cb: cb, slowQueryThreshold: 100 * time.Millisecond}
 }
 
 // NewConnWithThreshold creates a connection wrapper with a custom slow query threshold.
-func NewConnWithThreshold(pool *pgxpool.Pool, threshold time.Duration) *Conn {
+func NewConnWithThreshold(pool *pgxpool.Pool, cb *CircuitBreaker, threshold time.Duration) *Conn {
 	if threshold <= 0 {
 		threshold = 100 * time.Millisecond
 	}
-	return &Conn{pool: pool, slowQueryThreshold: threshold}
+	return &Conn{pool: pool, cb: cb, slowQueryThreshold: threshold}
 }
 
 // Pool returns the underlying pgxpool.Pool for operations that require
@@ -620,11 +636,8 @@ func (c *Conn) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	} else if conn, ok := ConnFromContext(ctx); ok {
 		row = conn.QueryRow(ctx, sql, args...)
 	} else {
-		dbCircuitBreaker.mu.Lock()
-		cbState := dbCircuitBreaker.state
-		dbCircuitBreaker.mu.Unlock()
-		if cbState == "open" {
-			recordDBFailure()
+		if c.cb != nil && c.cb.State() == "open" {
+			c.cb.recordFailure()
 			return &errRow{err: ErrDBCircuitOpen}
 		}
 		row = c.pool.QueryRow(ctx, sql, args...)
@@ -658,18 +671,17 @@ func (c *Conn) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, er
 	} else if conn, ok := ConnFromContext(ctx); ok {
 		rows, err = conn.Query(ctx, sql, args...)
 	} else {
-		dbCircuitBreaker.mu.Lock()
-		cbState := dbCircuitBreaker.state
-		dbCircuitBreaker.mu.Unlock()
-		if cbState == "open" {
-			recordDBFailure()
+		if c.cb != nil && c.cb.State() == "open" {
+			c.cb.recordFailure()
 			return nil, ErrDBCircuitOpen
 		}
 		rows, err = c.pool.Query(ctx, sql, args...)
 		if err != nil {
-			recordDBFailure()
-		} else {
-			recordDBSuccess()
+			if c.cb != nil {
+				c.cb.recordFailure()
+			}
+		} else if c.cb != nil {
+			c.cb.recordSuccess()
 		}
 	}
 	if dur := time.Since(start); dur > c.slowQueryThreshold {
@@ -698,18 +710,17 @@ func (c *Conn) Exec(ctx context.Context, sql string, args ...any) (pgconn.Comman
 	} else if conn, ok := ConnFromContext(ctx); ok {
 		tag, err = conn.Exec(ctx, sql, args...)
 	} else {
-		dbCircuitBreaker.mu.Lock()
-		cbState := dbCircuitBreaker.state
-		dbCircuitBreaker.mu.Unlock()
-		if cbState == "open" {
-			recordDBFailure()
+		if c.cb != nil && c.cb.State() == "open" {
+			c.cb.recordFailure()
 			return pgconn.CommandTag{}, ErrDBCircuitOpen
 		}
 		tag, err = c.pool.Exec(ctx, sql, args...)
 		if err != nil {
-			recordDBFailure()
-		} else {
-			recordDBSuccess()
+			if c.cb != nil {
+				c.cb.recordFailure()
+			}
+		} else if c.cb != nil {
+			c.cb.recordSuccess()
 		}
 	}
 	if dur := time.Since(start); dur > c.slowQueryThreshold {

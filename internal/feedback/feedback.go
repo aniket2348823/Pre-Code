@@ -58,33 +58,54 @@ type TaskTypeStats struct {
 
 const maxOutcomes = 10000
 
+// taskModelStat tracks per-(task, model) outcomes so GetBestModel can answer
+// "best model for this task type" instead of "best model overall".
+type taskModelStat struct {
+	requests int
+	accepted int
+}
+
 // Engine tracks outcomes and computes learning metrics.
 type Engine struct {
-	mu       sync.RWMutex
-	outcomes []Outcome
-	models   map[string]*ModelStats
-	tasks    map[string]*TaskTypeStats
-	mem      *memory.Manager
+	mu         sync.RWMutex
+	outcomes   []Outcome
+	models     map[string]*ModelStats
+	tasks      map[string]*TaskTypeStats
+	taskModels map[string]map[string]*taskModelStat
+	mem        *memory.Manager
 }
 
 // NewEngine creates a feedback engine.
 func NewEngine(mem *memory.Manager) *Engine {
 	return &Engine{
-		models: make(map[string]*ModelStats),
-		tasks:  make(map[string]*TaskTypeStats),
-		mem:    mem,
+		models:     make(map[string]*ModelStats),
+		tasks:      make(map[string]*TaskTypeStats),
+		taskModels: make(map[string]map[string]*taskModelStat),
+		mem:        mem,
 	}
 }
 
+// HasMemory reports whether outcomes are mirrored into long-term memory.
+func (e *Engine) HasMemory() bool { return e != nil && e.mem != nil }
+
 // RecordOutcome records the result of a user interaction.
+//
+// The long-term memory write happens outside the engine lock: StoreEpisode does
+// I/O (and, with a remote store, a network round-trip) and previously blocked
+// every concurrent reader and writer for its duration.
 func (e *Engine) RecordOutcome(ctx context.Context, o Outcome) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			slog.Warn("feedback: outcome not recorded, context done", "error", err)
+			return
+		}
+	}
 
 	if o.CreatedAt.IsZero() {
 		o.CreatedAt = time.Now()
 	}
 
+	e.mu.Lock()
 	e.outcomes = append(e.outcomes, o)
 	if len(e.outcomes) > maxOutcomes {
 		e.outcomes = e.outcomes[len(e.outcomes)-maxOutcomes:]
@@ -123,10 +144,32 @@ func (e *Engine) RecordOutcome(ctx context.Context, o Outcome) {
 		ts.RejectedCount++
 	}
 	ts.AcceptRate = float64(ts.AcceptedCount) / float64(ts.TotalRequests)
-	ts.AvgScore = ts.AvgScore*(1-alpha) + o.Score*alpha
+	// alpha must be derived from the task's own counts, not the model's.
+	taskAlpha := 1.0 / float64(ts.TotalRequests)
+	ts.AvgScore = ts.AvgScore*(1-taskAlpha) + o.Score*taskAlpha
 
-	// Store in memory for future recall
-	if e.mem != nil {
+	// Update per-(task, model) counters used by GetBestModel.
+	byModel, ok := e.taskModels[o.TaskType]
+	if !ok {
+		byModel = make(map[string]*taskModelStat)
+		e.taskModels[o.TaskType] = byModel
+	}
+	tm, ok := byModel[o.Model]
+	if !ok {
+		tm = &taskModelStat{}
+		byModel[o.Model] = tm
+	}
+	tm.requests++
+	if o.Accepted {
+		tm.accepted++
+	}
+	ts.BestModel = e.bestModelLocked(o.TaskType)
+
+	mem := e.mem
+	e.mu.Unlock()
+
+	// Store in memory for future recall (outside the lock).
+	if mem != nil && ctx != nil {
 		title := fmt.Sprintf("feedback: %s via %s", o.TaskType, o.Model)
 		content := fmt.Sprintf("Model: %s, Accepted: %v, Score: %.2f, Cost: $%.4f",
 			o.Model, o.Accepted, o.Score, o.Cost)
@@ -134,11 +177,30 @@ func (e *Engine) RecordOutcome(ctx context.Context, o Outcome) {
 		if o.Accepted {
 			importance = 0.8
 		}
-		err := e.mem.StoreEpisode(ctx, o.UserID, "feedback", title, content, importance)
-		if err != nil {
+		if err := mem.StoreEpisode(ctx, o.UserID, "feedback", title, content, importance); err != nil {
 			slog.Warn("feedback: failed to store in memory", "error", err)
 		}
 	}
+}
+
+// bestModelLocked returns the highest accept-rate model for a task type with at
+// least minModelSamples observations (caller must hold the lock).
+func (e *Engine) bestModelLocked(taskType string) string {
+	const minModelSamples = 5
+
+	var bestModel string
+	var bestRate float64
+	for model, st := range e.taskModels[taskType] {
+		if st.requests < minModelSamples {
+			continue
+		}
+		rate := float64(st.accepted) / float64(st.requests)
+		if rate > bestRate {
+			bestRate = rate
+			bestModel = model
+		}
+	}
+	return bestModel
 }
 
 // GetModelStats returns stats for all models.
@@ -169,21 +231,7 @@ func (e *Engine) GetTaskStats() map[string]*TaskTypeStats {
 func (e *Engine) GetBestModel(taskType string) string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-
-	var bestModel string
-	var bestRate float64
-
-	for _, ms := range e.models {
-		if ms.TotalRequests < 5 {
-			continue // need minimum data
-		}
-		if ms.AcceptRate > bestRate {
-			bestRate = ms.AcceptRate
-			bestModel = ms.Model
-		}
-	}
-
-	return bestModel
+	return e.bestModelLocked(taskType)
 }
 
 // GetRecentOutcomes returns the last N outcomes.

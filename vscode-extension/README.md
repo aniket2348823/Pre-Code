@@ -5,6 +5,7 @@ Verify AI-generated code with VigilAgent's Shift-Zero pipeline directly from VS 
 ## Features
 
 - **@vigilagent chat participant** — Type `@vigilagent` in the chat to verify code
+- **Native chat model provider** — Registers vendor `vigilagent` via `languageModelChatProviders`, so gateway models appear in VS Code's standard model picker
 - **Deterministic scanning** — Run static analysis without LLM costs
 - **Full verification pipeline** — Security, architecture, compliance, cost, and red team analysis
 - **Confidence scoring** — Calibrated grade (A-F) for code quality
@@ -62,9 +63,15 @@ VigilAgent Backend (Go)
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `vigilagent.backendUrl` | `http://localhost:8080` | Backend URL |
+| `vigilagent.gatewayUrl` | `http://localhost:9090` | Secure AI Gateway URL for chat models and `/v1/responses` |
+| `vigilagent.customBaseUrl` | `""` | Custom OpenAI-compatible LLM endpoint; set by the Configure API Keys wizard (Custom provider). Plain HTTP only for localhost; use HTTPS for remote endpoints |
 | `vigilagent.defaultLanguage` | `auto` | Default language for scans |
 | `vigilagent.autoVerify` | `true` | Auto-verify LLM responses |
 | `vigilagent.showConfidenceBadge` | `true` | Show confidence in status bar |
+
+### Local development
+
+The wizard's "Local development (no API key needed)" option stores the literal key `local-dev`. The backend accepts it only when all three gates hold: development environment, `VIGILAGENT_ALLOW_LOCAL_DEV=true`, and a loopback request. Production always rejects it.
 
 ## Requirements
 

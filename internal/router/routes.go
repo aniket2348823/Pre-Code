@@ -24,9 +24,17 @@ func (r *Router) setupRoutes() {
 		public.Use(r.authRateLimitMiddleware)
 		public.Use(mw.BodySizeLimiter(mw.DefaultBodySizeConfig()))
 		public.Use(mw.SanitizeMiddleware)
+		// Minimal unauthenticated audit: login/register have no claims when the
+		// audit middleware runs, so they cannot live in the protected group.
+		// auditSink() returns nil when auditing is disabled, in which case the
+		// routes below are registered on the plain public group.
+		auditedPublic := public
+		if sink := r.auditSink(); sink != nil {
+			auditedPublic = public.With(mw.AuditMiddleware(sink))
+		}
 		{
-			public.Post("/auth/register", r.registerHandler)
-			public.With(r.loginRateLimiter.Middleware()).Post("/auth/login", r.loginHandler)
+			auditedPublic.Post("/auth/register", r.registerHandler)
+			auditedPublic.With(r.loginRateLimiter.Middleware()).Post("/auth/login", r.loginHandler)
 			public.Post("/auth/forgot-password", r.forgotPasswordHandler)
 			public.Post("/auth/reset-password", r.resetPasswordHandler)
 			public.Get("/auth/verify-email", r.verifyEmailHandler)
@@ -39,6 +47,12 @@ func (r *Router) setupRoutes() {
 
 		protected := v1.Group(nil)
 		protected.Use(r.authMiddleware)
+		// Audit AFTER auth so every row carries the authenticated user ID.
+		// Mounted here (not in the global hardening stack) and nowhere else, so
+		// each state-changing request produces exactly one audit event.
+		if sink := r.auditSink(); sink != nil {
+			protected.Use(mw.AuditMiddleware(sink))
+		}
 		protected.Use(r.apiKeyRateLimitMiddleware)
 		protected.Use(mw.BodySizeLimiter(mw.DefaultBodySizeConfig()))
 

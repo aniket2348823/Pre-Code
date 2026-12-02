@@ -3,12 +3,17 @@ package security
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
 )
+
+// cleanSecretsPattern strips "key = value" pairs from log context. Hoisted to
+// package level so it is compiled once instead of once per scanned line.
+var cleanSecretsPattern = regexp.MustCompile(`(?i)(password|secret|key|token)\s*[:=]\s*\S+`)
 
 // DetectionPattern defines a regex pattern and its label for credential matching.
 type DetectionPattern struct {
@@ -183,8 +188,7 @@ func (s *CredentialScanner) ScanString(text string) ScanResult {
 // cleanSecrets strips actual secret values from a line for safe logging.
 func cleanSecrets(line string) string {
 	// Replace anything after : or = that looks like a secret.
-	line = regexp.MustCompile(`(?i)(password|secret|key|token)\s*[:=]\s*\S+`).ReplaceAllString(line, `$1=[REDACTED]`)
-	return line
+	return cleanSecretsPattern.ReplaceAllString(line, `$1=[REDACTED]`)
 }
 
 func truncate(s string, max int) string {
@@ -194,15 +198,43 @@ func truncate(s string, max int) string {
 	return s
 }
 
+// maxBufferedResponse caps the non-streaming buffer. Responses larger than
+// this are flushed through the redactor incrementally and then passed through
+// (with an X-VigilAgent-Redaction: truncated marker) instead of being held in
+// memory until the handler returns — an unbounded buffer is a trivial
+// memory-exhaustion vector for any large body.
+const maxBufferedResponse = 8 << 20 // 8 MiB
+
+// RedactionTruncatedHeader marks a response that exceeded maxBufferedResponse:
+// only the buffered prefix was scanned for credentials.
+const RedactionTruncatedHeader = "X-VigilAgent-Redaction"
+
 // redactorWriter wraps an http.ResponseWriter to scan the body before sending.
+//
+// Buffered (non-streaming) responses are held until the handler returns so the
+// whole body can be redacted and Content-Length corrected. Streaming responses
+// (SSE / NDJSON / chunked text) are passed through untouched and flushed on
+// every write, because buffering them would both stall the stream and corrupt
+// any signature computed over the original bytes. Non-streaming bodies are
+// capped at maxBufferedResponse; past the cap the writer switches to
+// pass-through.
 type redactorWriter struct {
 	scanner    *CredentialScanner
 	underlying http.ResponseWriter
 	buf        bytes.Buffer
-	wrote      bool
+	wrote      bool // a flush already committed bytes downstream
+	streaming  bool // pass-through mode: no buffering, no rewriting
+	truncated  bool // over maxBufferedResponse: buffered prefix flushed, rest pass-through
+	headerSent bool
+	pending    bool // WriteHeader was called but held back for redaction
 	statusCode int
 	logFunc    func(LeakEvent)
 }
+
+var (
+	_ http.ResponseWriter = (*redactorWriter)(nil)
+	_ http.Flusher        = (*redactorWriter)(nil)
+)
 
 // newRedactorWriter creates a wrapping response writer that intercepts writes.
 func newRedactorWriter(w http.ResponseWriter, scanner *CredentialScanner, logFunc func(LeakEvent)) *redactorWriter {
@@ -219,43 +251,171 @@ func (rw *redactorWriter) Header() http.Header {
 }
 
 func (rw *redactorWriter) Write(b []byte) (int, error) {
+	if rw.truncated {
+		// Past the cap: everything after the flushed prefix is pass-through.
+		return rw.underlying.Write(b)
+	}
+	if rw.streaming {
+		if !rw.headerSent {
+			rw.underlying.WriteHeader(rw.statusCode)
+			rw.headerSent = true
+		}
+		n, err := rw.underlying.Write(b)
+		rw.flushDownstream()
+		return n, err
+	}
 	if rw.wrote {
 		// After the initial flush, redact each subsequent chunk individually
-		// so header-first or streamed responses never bypass redaction.
+		// so header-first responses never bypass redaction.
 		result := rw.scanner.ScanBytes(b)
-		for _, leak := range result.Leaks {
-			if rw.logFunc != nil {
-				rw.logFunc(leak)
-			}
+		rw.logLeaks(result.Leaks)
+		redacted := []byte(result.RedactedBody)
+		if _, err := rw.underlying.Write(redacted); err != nil {
+			return 0, err
 		}
-		return rw.underlying.Write([]byte(result.RedactedBody))
+		return len(b), nil
+	}
+	if isStreamingResponse(rw.Header()) {
+		rw.enableStreaming()
+		return rw.Write(b)
+	}
+	if rw.buf.Len()+len(b) > maxBufferedResponse {
+		// Would exceed the cap: redact and commit what is buffered, mark the
+		// response, then stream the rest through without buffering it.
+		rw.truncateBuffer()
+		n, err := rw.underlying.Write(b)
+		return n, err
 	}
 	rw.buf.Write(b)
 	return len(b), nil
 }
 
-func (rw *redactorWriter) WriteHeader(code int) {
-	rw.statusCode = code
-	if !rw.wrote {
-		rw.flush()
-	}
-	rw.underlying.WriteHeader(code)
+// truncateBuffer commits the buffered prefix (redacted) and switches the writer
+// to pass-through mode. Called only from Write, before anything was sent, so
+// the marker header can still reach the client.
+func (rw *redactorWriter) truncateBuffer() {
+	rw.truncated = true
+	rw.Header().Set(RedactionTruncatedHeader, "truncated")
+	// A pass-through tail means the scanned prefix is only part of the body;
+	// a handler-declared length no longer describes what we send once the
+	// prefix changes size, so leave no stale value behind.
+	rw.Header().Del("Content-Length")
+	rw.flush()
 	rw.wrote = true
 }
 
-func (rw *redactorWriter) flush() {
-	if rw.buf.Len() == 0 {
+func (rw *redactorWriter) WriteHeader(code int) {
+	if rw.wrote || rw.headerSent {
 		return
 	}
-	result := rw.scanner.ScanBytes(rw.buf.Bytes())
-	for _, leak := range result.Leaks {
-		if rw.logFunc != nil {
-			rw.logFunc(leak)
+	rw.statusCode = code
+	if rw.streaming || isStreamingResponse(rw.Header()) {
+		rw.enableStreaming()
+		return
+	}
+	// Non-streaming: hold the header back until the body has been redacted so
+	// Content-Length can be corrected before it goes out.
+	rw.pending = true
+}
+
+// Flush implements http.Flusher. It commits anything buffered and forwards the
+// flush to the wrapped writer, tolerating writers that cannot flush.
+func (rw *redactorWriter) Flush() {
+	if !rw.streaming {
+		if !rw.wrote && isStreamingResponse(rw.Header()) {
+			rw.enableStreaming()
+		} else {
+			rw.flush()
 		}
 	}
-	rw.underlying.Write([]byte(result.RedactedBody))
+	rw.flushDownstream()
+}
+
+// flushDownstream forwards a flush to the wrapped writer via
+// http.ResponseController so optional interfaces are resolved correctly.
+func (rw *redactorWriter) flushDownstream() {
+	if err := http.NewResponseController(rw.underlying).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		// Best effort: a failed flush must not break the response.
+		_ = err
+	}
+}
+
+// enableStreaming switches the writer to pass-through mode, emitting the
+// header and any already-buffered bytes unmodified.
+func (rw *redactorWriter) enableStreaming() {
+	rw.streaming = true
+	// A streamed body has no fixed length; a stale Content-Length would
+	// desynchronise the connection.
+	rw.Header().Del("Content-Length")
+	if !rw.headerSent {
+		rw.underlying.WriteHeader(rw.statusCode)
+		rw.headerSent = true
+	}
+	if rw.buf.Len() > 0 {
+		_, _ = rw.underlying.Write(rw.buf.Bytes())
+		rw.buf.Reset()
+	}
+	rw.pending = false
+	rw.wrote = true
+}
+
+// flush redacts the buffered body (non-streaming path) and commits it.
+func (rw *redactorWriter) flush() {
+	if rw.streaming || rw.wrote {
+		return
+	}
+	if rw.buf.Len() == 0 {
+		if rw.pending && !rw.headerSent {
+			rw.underlying.WriteHeader(rw.statusCode)
+			rw.headerSent = true
+		}
+		rw.wrote = true
+		return
+	}
+	original := rw.buf.Bytes()
+	body := append([]byte(nil), original...)
+	result := rw.scanner.ScanBytes(body)
+	rw.logLeaks(result.Leaks)
+	body = []byte(result.RedactedBody)
+	if len(body) != len(original) {
+		// Redaction changed the size: drop the stale length and let the
+		// server recompute it from the bytes we write.
+		rw.Header().Del("Content-Length")
+	}
+	rw.underlying.WriteHeader(rw.statusCode)
+	rw.headerSent = true
+	if len(body) > 0 {
+		_, _ = rw.underlying.Write(body)
+	}
 	rw.buf.Reset()
 	rw.wrote = true
+}
+
+func (rw *redactorWriter) logLeaks(leaks []LeakEvent) {
+	if rw.logFunc == nil {
+		return
+	}
+	for _, leak := range leaks {
+		rw.logFunc(leak)
+	}
+}
+
+// isStreamingResponse reports whether the response headers describe a streamed
+// body, which must not be buffered or rewritten.
+func isStreamingResponse(h http.Header) bool {
+	contentType := strings.ToLower(h.Get("Content-Type"))
+	if strings.Contains(contentType, "text/event-stream") ||
+		strings.Contains(contentType, "application/x-ndjson") ||
+		strings.Contains(contentType, "application/ndjson") ||
+		strings.Contains(contentType, "application/jsonl") {
+		return true
+	}
+	// Chunked alone is not proof of streaming (many JSON handlers omit
+	// Content-Length); only combine it with a text stream content type.
+	if strings.Contains(strings.ToLower(h.Get("Transfer-Encoding")), "chunked") {
+		return strings.HasPrefix(contentType, "text/") && !strings.Contains(contentType, "html")
+	}
+	return false
 }
 
 // Unwrap returns the underlying ResponseWriter for http.ResponseController.

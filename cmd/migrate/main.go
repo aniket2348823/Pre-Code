@@ -58,6 +58,26 @@ func main() {
 		}
 		newVersion, _ := database.CurrentVersion(ctx, pg.Pool)
 		slog.Info("migrations applied successfully", "from_version", version, "to_version", newVersion)
+	case "down":
+		version, _ := database.CurrentVersion(ctx, pg.Pool)
+		reverted, err := database.MigrateDown(ctx, pg.Pool, migrationsDir, 1)
+		if err != nil {
+			slog.Error("down migration failed", "error", err)
+			os.Exit(1)
+		}
+		newVersion, _ := database.CurrentVersion(ctx, pg.Pool)
+		slog.Info("migration reverted", "reverted", reverted, "from_version", version, "to_version", newVersion)
+	case "down-all":
+		version, _ := database.CurrentVersion(ctx, pg.Pool)
+		reverted, err := database.MigrateDown(ctx, pg.Pool, migrationsDir, 0)
+		if err != nil {
+			slog.Error("down migration failed", "error", err)
+			os.Exit(1)
+		}
+		newVersion, _ := database.CurrentVersion(ctx, pg.Pool)
+		slog.Info("all migrations reverted", "reverted", reverted, "from_version", version, "to_version", newVersion)
+	case "check":
+		runCheck(ctx, pg.Pool)
 	case "version":
 		version, err := database.CurrentVersion(ctx, pg.Pool)
 		if err != nil {
@@ -83,7 +103,7 @@ func main() {
 			fmt.Println("  ❌ audit_logs table NOT found — run 'up' to apply migrations")
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (expected: up, version, status)\n", command)
+		fmt.Fprintf(os.Stderr, "unknown command %q (expected: up, down, down-all, check, version, status)\n", command)
 		os.Exit(2)
 	}
 }

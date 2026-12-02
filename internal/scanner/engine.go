@@ -10,8 +10,9 @@ import (
 // Engine runs a set of analyzers and reconciles their findings.
 type Engine struct {
 	analyzers      []Analyzer
-	minConfidence  float64 // minimum confidence to include in report (default 0.30)
-	suppressTestFP bool    // suppress common false positives in test files
+	minConfidence  float64  // minimum confidence to include in report (default 0.30)
+	suppressTestFP bool     // suppress common false positives in test files
+	languageFilter []string // optional filter to run only specific analyzers by name
 }
 
 // EngineOption configures the engine.
@@ -31,6 +32,15 @@ func WithTestFPSuppression() EngineOption {
 	}
 }
 
+// WithLanguageFilter sets a filter to run only specific analyzers by name.
+// If empty or nil, all available analyzers run. Valid analyzer names:
+// "goast", "pyast", "rustast", "builtin", "config", "semgrep", "bandit".
+func WithLanguageFilter(langs []string) EngineOption {
+	return func(e *Engine) {
+		e.languageFilter = langs
+	}
+}
+
 func NewEngine(analyzers ...Analyzer) *Engine {
 	return &Engine{
 		analyzers:      analyzers,
@@ -39,10 +49,24 @@ func NewEngine(analyzers ...Analyzer) *Engine {
 	}
 }
 
-// DefaultEngine wires the builtin regex analyzer plus real-tool adapters using
-// the real command runner. Adapters self-skip when their tool is absent.
-func DefaultEngine() *Engine {
-	return NewEngine(NewBuiltinAnalyzer(), NewBanditAnalyzer(nil), NewSemgrepAnalyzer(nil))
+// DefaultEngine wires the builtin regex analyzer, the Go AST analyzer, the
+// Python AST analyzer, the Rust AST analyzer, the config/IaC analyzer, and
+// real-tool adapters using the real command runner. Adapters self-skip when
+// their tool is absent or the input is not applicable.
+func DefaultEngine(opts ...EngineOption) *Engine {
+	eng := NewEngine(
+		NewBuiltinAnalyzer(),
+		NewGoASTAnalyzer(),
+		NewPyASTAnalyzer(),
+		NewRustASTAnalyzer(),
+		NewConfigAnalyzer(),
+		NewBanditAnalyzer(nil),
+		NewSemgrepAnalyzer(nil),
+	)
+	for _, opt := range opts {
+		opt(eng)
+	}
+	return eng
 }
 
 // maxCodeSize is the maximum code size (5MB) allowed per scan to prevent OOM.
@@ -65,6 +89,11 @@ func (e *Engine) Run(ctx context.Context, in Input) *Report {
 
 	var raw []Finding
 	for _, a := range e.analyzers {
+		// Skip analyzers not matching the language filter
+		if !e.shouldRunAnalyzer(a.Name()) {
+			rep.AnalyzersSkipped[a.Name()] = "filtered by language parameter"
+			continue
+		}
 		if !a.Available() {
 			rep.AnalyzersSkipped[a.Name()] = a.Name() + " not available"
 			continue
@@ -98,9 +127,28 @@ func (e *Engine) Run(ctx context.Context, in Input) *Report {
 	return rep
 }
 
+// shouldRunAnalyzer returns true if the analyzer should run based on the language filter.
+// If languageFilter is empty/nil, all analyzers run.
+func (e *Engine) shouldRunAnalyzer(name string) bool {
+	if len(e.languageFilter) == 0 {
+		return true
+	}
+	for _, lang := range e.languageFilter {
+		if strings.EqualFold(name, lang) {
+			return true
+		}
+	}
+	return false
+}
+
 // mergeScoreAndFilter dedupes findings by fingerprint, computes confidence
 // with file context, and filters out low-confidence false positives.
 func (e *Engine) mergeScoreAndFilter(raw []Finding, filename string) []Finding {
+	// Annotate overlapping rules that describe the same defect on the same line
+	// with a shared ClusterID and cross-rule aliases. Findings are preserved so
+	// per-rule coverage stays observable; consumers can group by ClusterID.
+	raw = ClusterFindings(raw)
+
 	byFP := map[string]*Finding{}
 	order := []string{}
 	for _, f := range raw {
@@ -130,6 +178,7 @@ func (e *Engine) mergeScoreAndFilter(raw []Finding, filename string) []Finding {
 	for _, fp := range order {
 		f := byFP[fp]
 		f.Confidence = ConfidenceWithFile(f.Severity, f.Analyzers, f.Filename, f.Snippet)
+		f.Confidence = CalibrateConfidence(f.RuleID, f.Confidence)
 
 		// Fully suppress findings in testdata directories — these are fixture files.
 		if isTestDataFile(f.Filename) {

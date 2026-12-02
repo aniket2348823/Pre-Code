@@ -623,6 +623,9 @@ func buildTsQuery(query string) string {
 }
 
 // EnsurePgTrgmExtension enables the pg_trgm extension for fuzzy search.
+// Canonical source is migration 000001 (installed into the extensions schema);
+// this idempotent helper is retained as a fallback and is covered by existing
+// tests. It is not data-dependent.
 func EnsurePgTrgmExtension(ctx context.Context, pool *database.Conn) error {
 	_, err := pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm")
 	return err
@@ -630,6 +633,12 @@ func EnsurePgTrgmExtension(ctx context.Context, pool *database.Conn) error {
 
 // EnsureRequiredTables creates all required tables for the RAG system.
 // NOTE: In production, use migration files instead of this function.
+//
+// The skill_embeddings table and its content_text/updated_at columns are now
+// owned by migrations 000001 + 000002. The CREATE TABLE below is retained only
+// as an idempotent fallback (and to preserve the existing bootstrap-test
+// contract). The HNSW/IVFFlat index selection further down stays here: it is
+// genuinely data- and opclass-dependent and must not live in a migration.
 func EnsureRequiredTables(ctx context.Context, pool *database.Conn) error {
 	_, err := pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS skill_embeddings (

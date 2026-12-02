@@ -5,9 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 )
+
+// nimFallbackModel is the default model used when the requested model
+// returns 404 (not deployed on the account). Must be free-tier.
+const nimFallbackModel = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 // NVIDIANIMAdapter implements the Provider interface for NVIDIA NIM.
 type NVIDIANIMAdapter struct {
@@ -22,7 +27,7 @@ func NewNVIDIANIM(apiKey string) *NVIDIANIMAdapter {
 		apiKey:  apiKey,
 		baseURL: "https://integrate.api.nvidia.com/v1",
 		httpClient: &http.Client{
-			Timeout: 120 * time.Second,
+			Timeout: 300 * time.Second,
 		},
 	}
 }
@@ -65,7 +70,7 @@ func (n *NVIDIANIMAdapter) Chat(ctx context.Context, req *ChatRequest) (*ChatRes
 	// NVIDIA NIM serverless endpoints return HTTP 202 when a model is cold
 	// and needs to spin up. Retry with backoff until the model is warm.
 	const maxRetries = 3
-	retryDelays := []time.Duration{10 * time.Second, 15 * time.Second, 20 * time.Second}
+	retryDelays := []time.Duration{30 * time.Second, 45 * time.Second, 60 * time.Second}
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		httpReq, err := http.NewRequestWithContext(ctx, "POST", n.baseURL+"/chat/completions", bytes.NewReader(body))
@@ -100,6 +105,20 @@ func (n *NVIDIANIMAdapter) Chat(ctx context.Context, req *ChatRequest) (*ChatRes
 		}
 
 		if resp.StatusCode != 200 {
+			// 404 means the model doesn't exist on this account. Retry once
+			// with a known-working fallback so BYOK users don't hit dead models.
+			if resp.StatusCode == 404 && req.Model != nimFallbackModel {
+				slog.Warn("nvidia nim model not found, retrying with fallback",
+					"model", req.Model, "fallback", nimFallbackModel)
+				req.Model = nimFallbackModel
+				body, _ = json.Marshal(OpenAIStyleStreamRequest{
+					Model:       req.Model,
+					Messages:    msgs,
+					MaxTokens:   req.MaxTokens,
+					Temperature: req.Temperature,
+				})
+				continue
+			}
 			return nil, fmt.Errorf("nvidia nim returned status %d: %s", resp.StatusCode, string(respBody))
 		}
 
@@ -172,11 +191,14 @@ func (n *NVIDIANIMAdapter) Stream(ctx context.Context, req *ChatRequest) (<-chan
 
 func calculateNIMCost(model string, inputTokens, outputTokens int) float64 {
 	pricing := map[string]struct{ input, output float64 }{
-		"nvidia/llama-3.1-405b-instruct":   {0.003, 0.009},
-		"nvidia/llama-3.1-70b-instruct":    {0.00088, 0.00088},
-		"nvidia/llama-3.1-8b-instruct":     {0.00018, 0.00018},
-		"meta/llama-3.1-8b-instruct":       {0.0001, 0.0001},
-		"nvidia/mistral-nemo-12b-instruct": {0.0002, 0.0002},
+		"nvidia/llama-3.1-405b-instruct":        {0.003, 0.009},
+		"nvidia/llama-3.1-70b-instruct":         {0.00088, 0.00088},
+		"nvidia/llama-3.1-8b-instruct":          {0.00018, 0.00018},
+		"meta/llama-3.1-8b-instruct":            {0.0001, 0.0001},
+		"nvidia/nemotron-3-nano-30b-a3b":        {0, 0},
+		"nvidia/nemotron-3.5-lightning-30b-a3b": {0, 0},
+		"meta/llama-3.2-11b-vision-instruct":    {0, 0},
+		"nvidia/mistral-nemo-12b-instruct":      {0.0002, 0.0002},
 	}
 
 	p, ok := pricing[model]

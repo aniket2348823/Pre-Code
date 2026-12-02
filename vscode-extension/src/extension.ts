@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
+import { randomBytes } from 'crypto';
 import { VigilAgentChatParticipant } from './chat';
-import { VigilAgentClient, Finding, GatewayModel } from './client';
+import { VigilAgentClient, Finding, GatewayModel, validateCustomBaseUrl } from './client';
 import { VigilAgentMcpClient } from './mcpClient';
 import { VigilAgentStatusBar } from './statusbar';
 import { DiagnosticManager } from './diagnostics';
@@ -98,16 +99,27 @@ class VigilAgentChatModelProvider implements vscode.LanguageModelChatProvider {
         }));
 
         try {
-            const result = await this.client.chatViaGateway(
-                this.gatewayUrl,
-                history,
-                model.id,
-                (chunk) => {
-                    if (!token.isCancellationRequested) {
-                        progress.report(new vscode.LanguageModelTextPart(chunk));
-                    }
-                }
-            );
+            // Bridge VS Code's CancellationToken into the fetch AbortSignal so
+            // "Stop generation" cancels the in-flight gateway request, not just
+            // the UI rendering of subsequent chunks.
+            const abort = new AbortController();
+            const cancellationSub = token.onCancellationRequested(() => abort.abort());
+            let result;
+            try {
+                result = await this.client.chatViaGateway(
+                    this.gatewayUrl,
+                    history,
+                    model.id,
+                    (chunk) => {
+                        if (!token.isCancellationRequested) {
+                            progress.report(new vscode.LanguageModelTextPart(chunk));
+                        }
+                    },
+                    abort.signal
+                );
+            } finally {
+                cancellationSub.dispose();
+            }
 
             // Provenance footer — makes verified / unverified visible right in
             // the chat response, alongside the scan id (spec section 4).
@@ -128,12 +140,15 @@ class VigilAgentChatModelProvider implements vscode.LanguageModelChatProvider {
             }
 
             // Record the scan in the Security Findings view so the audit trail
-            // (scan id + provenance) is visible after the fact.
+            // (scan id + provenance) is visible after the fact, using the
+            // gateway's own advisory verdict rather than a placeholder.
+            const verdict = result.vigilagent;
             recordScan({
                 scanId,
                 filename: model.id,
-                grade: 'N/A',
-                score: 0,
+                grade: verdict?.grade || 'N/A',
+                score: verdict?.score ?? 0,
+                findingsCount: verdict?.findings_count,
                 provenance: provLabel,
                 findings: [],
                 timestamp: Date.now(),
@@ -206,6 +221,7 @@ interface ScanRecord {
     score: number;
     provenance: string; // verified | unverified | bypassed
     findings: Finding[];
+    findingsCount?: number; // gateway-reported count when per-finding detail isn't returned
     timestamp: number;
     uri?: string; // document URI so findings can be opened even in nested paths
 }
@@ -245,7 +261,7 @@ class ScanNode extends vscode.TreeItem {
             `${record.filename} — ${shortId}`,
             findingCount > 0 ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None
         );
-        this.description = `grade ${record.grade} · ${record.provenance}`;
+        this.description = `grade ${record.grade} · ${record.provenance}${record.findingsCount ? ` · ${record.findingsCount} finding(s)` : ''}`;
         this.tooltip = `scan ${record.scanId}\nprovenance: ${record.provenance}\n${new Date(record.timestamp).toLocaleString()}`;
         this.contextValue = 'scan';
     }
@@ -493,6 +509,21 @@ export function activate(context: vscode.ExtensionContext) {
         })
     );
 
+    // Cost analytics dashboard
+    context.subscriptions.push(
+        vscode.commands.registerCommand('vigilagent.showCostDashboard', () => {
+            const config = vscode.workspace.getConfiguration('vigilagent');
+            const gatewayUrl = config.get<string>('gatewayUrl', 'http://localhost:9090');
+            const panel = vscode.window.createWebviewPanel(
+                'costDashboard',
+                'VigilAgent Cost Analytics',
+                vscode.ViewColumn.One,
+                { enableScripts: true, localResourceRoots: [] }
+            );
+            panel.webview.html = getCostDashboardHtml(gatewayUrl);
+        })
+    );
+
     // Show info message
     vscode.window.showInformationMessage(
         'VigilAgent activated! Use @vigilagent in chat or run commands from the Command Palette.'
@@ -541,6 +572,7 @@ const KNOWN_PROVIDERS: ProviderInfo[] = [
     { id: 'cohere', name: 'Cohere', base_url: 'https://api.cohere.com', key_prefix: 'co-', key_hint: 'co-...', description: 'RAG-optimized models with strong enterprise features' },
     { id: 'nvidia_nim', name: 'NVIDIA NIM', base_url: 'https://build.nvidia.com/v1', key_prefix: 'nvapi-', key_hint: 'nvapi-...', description: "NVIDIA's inference microservices with optimized open models" },
     { id: 'openrouter', name: 'OpenRouter', base_url: 'https://openrouter.ai/api/v1', key_prefix: 'sk-or-', key_hint: 'sk-or-...', description: 'Unified gateway to 200+ models from all providers' },
+    { id: 'custom', name: 'Custom (OpenAI-compatible)', base_url: '', key_prefix: '', key_hint: 'any key', description: 'Local or custom OpenAI-compatible endpoint (e.g. freellmapi)' },
 ];
 
 async function configureProviderWizard(context: vscode.ExtensionContext): Promise<void> {
@@ -584,6 +616,12 @@ async function configureProviderWizard(context: vscode.ExtensionContext): Promis
         // API unreachable, use static list
     }
 
+    // The backend catalog may be stale and omit 'custom'; always offer it so
+    // users can configure a local OpenAI-compatible endpoint.
+    if (!providers.some(p => p.id === 'custom')) {
+        providers = [...providers, ...KNOWN_PROVIDERS.filter(p => p.id === 'custom')];
+    }
+
     const providerItems = providers.map(p => ({
         label: p.name,
         description: p.description,
@@ -599,6 +637,25 @@ async function configureProviderWizard(context: vscode.ExtensionContext): Promis
 
     if (!selectedProviderItem) { return; }
     const selectedProvider = selectedProviderItem.provider;
+
+    // ── Step 2b: Custom provider base URL (OpenAI-compatible endpoint) ──
+    // Base URL is not a credential, so it lives in workspace config rather
+    // than SecretStorage. assertSecureBackendUrl's rule applies here too:
+    // https anywhere, plain http only on localhost.
+    if (selectedProvider.id === 'custom') {
+        const currentBaseUrl = vscode.workspace.getConfiguration('vigilagent').get<string>('customBaseUrl', '');
+        const baseUrl = await vscode.window.showInputBox({
+            prompt: 'Enter your custom OpenAI-compatible base URL (e.g. http://127.0.0.1:31415/v1)',
+            value: currentBaseUrl,
+            placeHolder: 'http://127.0.0.1:31415/v1',
+            validateInput: validateCustomBaseUrl,
+        });
+        if (!baseUrl) { return; }
+        await vscode.workspace.getConfiguration('vigilagent').update(
+            'customBaseUrl', baseUrl.trim(), vscode.ConfigurationTarget.Global
+        );
+        vscode.window.showInformationMessage(`Custom endpoint saved: ${baseUrl.trim()}`);
+    }
 
     // ── Step 3: Enter API Key ──
     const llmKey = await vscode.window.showInputBox({
@@ -625,19 +682,22 @@ async function configureProviderWizard(context: vscode.ExtensionContext): Promis
     // ── Step 4: Select Model ──
     let models: ModelEntry[] = [];
 
-    // Try to fetch models from the API
-    try {
-        const resp = await fetch(`${backendUrl}/api/v1/providers/${selectedProvider.id}/models`, {
-            signal: AbortSignal.timeout(10000),
-        });
-        if (resp.ok) {
-            const data = await resp.json() as ProviderModelsResponse;
-            if (data.models) {
-                models = data.models;
+    // Try to fetch models from the API. Custom endpoints have no backend
+    // catalog, so skip the round-trip and go straight to manual model entry.
+    if (selectedProvider.id !== 'custom') {
+        try {
+            const resp = await fetch(`${backendUrl}/api/v1/providers/${selectedProvider.id}/models`, {
+                signal: AbortSignal.timeout(10000),
+            });
+            if (resp.ok) {
+                const data = await resp.json() as ProviderModelsResponse;
+                if (data.models) {
+                    models = data.models;
+                }
             }
+        } catch {
+            // API unreachable
         }
-    } catch {
-        // API unreachable
     }
 
     if (models.length === 0) {
@@ -693,8 +753,9 @@ function getDefaultModel(providerId: string): string {
         case 'groq': return 'llama-3.3-70b-versatile';
         case 'mistral': return 'mistral-large-latest';
         case 'cohere': return 'command-r-plus';
-        case 'nvidia_nim': return 'nvidia/llama-3.1-70b-instruct';
+        case 'nvidia_nim': return 'nvidia/nemotron-3.5-lightning-30b-a3b';
         case 'openrouter': return 'openai/gpt-4o';
+        case 'custom': return 'nemotron-3.5-lightning-30b-a3b';
         default: return 'gpt-4o';
     }
 }
@@ -1264,6 +1325,138 @@ function formatResultsWebview(result: Record<string, unknown>, filename: string)
     ${outputHtml}
 </body>
 </html>`;
+}
+
+// escapeForInlineScript escapes a config value for interpolation inside an
+// inline <script>. JSON.stringify alone is not enough: a value containing
+// "</script>" would terminate the script element and allow script injection.
+function escapeForInlineScript(value: string): string {
+    return JSON.stringify(value)
+        .replace(/&/g, '\\u0026')
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+}
+
+// safeConnectOrigin restricts the webview CSP connect-src to the parsed http(s)
+// origin of the configured gateway. Invalid configuration fails closed.
+function safeConnectOrigin(gatewayUrl: string): string {
+    try {
+        const parsed = new URL(gatewayUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return parsed.origin;
+        }
+    } catch { /* invalid config: no network access from the webview */ }
+    return "'none'";
+}
+
+export function getCostDashboardHtml(gatewayUrl: string): string {
+	const nonce = randomBytes(16).toString('hex');
+	const gatewayLiteral = escapeForInlineScript(gatewayUrl);
+	const connectSrc = safeConnectOrigin(gatewayUrl);
+	return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${connectSrc}; img-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
+<title>VigilAgent Cost Analytics</title>
+<style>
+body{font-family:var(--vscode-font-family);background:var(--vscode-editor-background);color:var(--vscode-editor-foreground);padding:20px}
+h1{color:var(--vscode-descriptionForeground);font-size:1.4em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-top:16px}
+.card{background:var(--vscode-sideBar-background);border:1px solid var(--vscode-widget-border);border-radius:8px;padding:16px}
+.card h3{margin:0 0 8px;font-size:0.9em;color:var(--vscode-descriptionForeground)}
+.card .value{font-size:1.8em;font-weight:bold;color:var(--vscode-textLink-foreground)}
+.card .sub{font-size:0.8em;color:var(--vscode-descriptionForeground);margin-top:4px}
+table{width:100%;border-collapse:collapse;margin-top:16px}
+th,td{text-align:left;padding:8px;border-bottom:1px solid var(--vscode-widget-border)}
+th{color:var(--vscode-descriptionForeground);font-weight:normal;font-size:0.85em}
+.bar{height:8px;border-radius:4px;background:var(--vscode-progressBar-background)}
+.bar-fill{height:100%;border-radius:4px;background:var(--vscode-textLink-foreground)}
+.loading{color:var(--vscode-descriptionForeground);font-style:italic}
+.error{color:var(--vscode-errorForeground)}
+</style>
+</head>
+<body>
+<h1>Cost Analytics</h1>
+<div class="grid" id="cards">
+<div class="card"><h3>Total Cost (30d)</h3><div class="value" id="total-cost">--</div><div class="sub" id="total-cost-sub">Loading...</div></div>
+<div class="card"><h3>Requests (24h)</h3><div class="value" id="requests-24h">--</div><div class="sub" id="requests-24h-sub">Loading...</div></div>
+<div class="card"><h3>Cache Hit Rate</h3><div class="value" id="cache-rate">--</div><div class="sub">Response cache</div></div>
+<div class="card"><h3>Routing Savings</h3><div class="value" id="routing-savings">--</div><div class="sub">Model optimization</div></div>
+</div>
+<h2 style="margin-top:24px;font-size:1.1em">Cost by Model</h2>
+<table>
+<tr><th>Model</th><th>Requests</th><th>Cost</th><th>% of Total</th></tr>
+<tr id="model-rows"><td colspan="4" class="loading">Loading from gateway...</td></tr>
+</table>
+<h2 style="margin-top:24px;font-size:1.1em">Forecast</h2>
+<div class="card" style="max-width:400px"><h3>Projected Monthly Cost</h3><div class="value" id="forecast-cost">--</div><div class="sub" id="forecast-sub">Based on current usage trends</div>
+<div style="margin-top:12px"><div class="bar"><div class="bar-fill" id="budget-bar" style="width:0%"></div></div><div class="sub" style="margin-top:4px" id="budget-label">0% of budget used</div></div>
+</div>
+<script nonce="${nonce}">
+const GATEWAY = ${gatewayLiteral};
+
+async function loadData() {
+  // Try /v1/usage first (proxy endpoint)
+  try {
+    const r = await fetch(GATEWAY.replace(/\\/$/, '') + '/v1/usage');
+    if (r.ok) {
+      const d = await r.json();
+      const totalCost = d.total_cost_usd || d.total_cost || 0;
+      const totalReqs = d.total_requests || d.request_count || 0;
+      document.getElementById('total-cost').textContent = '$' + totalCost.toFixed(2);
+      document.getElementById('total-cost-sub').textContent = totalReqs + ' total requests';
+      document.getElementById('requests-24h').textContent = d.requests_24h || totalReqs;
+      document.getElementById('requests-24h-sub').textContent = 'All time';
+
+      // Model breakdown
+      const models = d.by_model || d.models || {};
+      const modelEntries = Object.entries(models);
+      if (modelEntries.length > 0) {
+        document.getElementById('model-rows').innerHTML = '';
+        const totalForPct = totalCost || 1;
+        modelEntries.forEach(([name, info]) => {
+          const cost = typeof info === 'object' ? (info.cost || info.total_cost || 0) : 0;
+          const reqs = typeof info === 'object' ? (info.requests || info.count || 0) : info;
+          const pct = ((cost / totalForPct) * 100).toFixed(1);
+          document.getElementById('model-rows').innerHTML +=
+            '<tr><td>' + name + '</td><td>' + reqs + '</td><td>$' + cost.toFixed(4) + '</td><td>' + pct + '%</td></tr>';
+        });
+      }
+
+      // Cache stats
+      if (d.cache) {
+        const hitRate = d.cache.hits + d.cache.misses > 0
+          ? ((d.cache.hits / (d.cache.hits + d.cache.misses)) * 100).toFixed(1) + '%'
+          : '0%';
+        document.getElementById('cache-rate').textContent = hitRate;
+      }
+    }
+  } catch(e) {
+    document.getElementById('total-cost-sub').textContent = 'Gateway unreachable';
+  }
+
+  // Try /analytics/cost-intel for forecast
+  try {
+    const r2 = await fetch(GATEWAY.replace(/\\/$/, '') + '/analytics/cost-intel/forecast?days=30');
+    if (r2.ok) {
+      const f = await r2.json();
+      if (f.projected_cost !== undefined) {
+        document.getElementById('forecast-cost').textContent = '$' + f.projected_cost.toFixed(2);
+      }
+      if (f.confidence !== undefined) {
+        document.getElementById('forecast-sub').textContent = 'Confidence: ' + (f.confidence * 100).toFixed(0) + '%';
+      }
+    }
+  } catch(e) { /* forecast optional */ }
+}
+
+loadData();
+</script>
+</body></html>`;
 }
 
 export function deactivate() {}
